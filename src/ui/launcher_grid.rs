@@ -18,6 +18,46 @@ fn is_app(app: &LauncherEntry) -> bool {
             .starts_with("shell:appsfolder\\")
 }
 
+/// Conservative maintenance detection: match complete words or known
+/// uninstaller executable stems, not arbitrary substrings in real app names.
+fn maintenance_app(app: &LauncherEntry) -> bool {
+    let name = app.name.to_lowercase();
+    let stem = app
+        .target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut words = name.split(|c: char| !c.is_alphanumeric());
+    let numbered_uninstaller = stem
+        .strip_prefix("unins")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()));
+    words.any(|word| {
+        matches!(
+            word,
+            "uninstall" | "uninstaller" | "uninstallation" | "deinstallieren" | "désinstaller"
+        )
+    }) || matches!(
+        stem.as_str(),
+        "uninstall" | "uninstaller" | "uninst" | "unwise" | "setup" | "installer" | "updater"
+    ) || stem.starts_with("uninstall-")
+        || stem.starts_with("uninstall_")
+        || numbered_uninstaller
+        || (stem == "msiexec"
+            && app.args.split_whitespace().any(|arg| {
+                let arg = arg.to_ascii_lowercase();
+                arg == "/uninstall" || arg.starts_with("/x")
+            }))
+}
+
+pub(crate) fn launcher_app_visible(app: &LauncherEntry, settings: &Settings) -> bool {
+    is_app(app)
+        && (!settings.launcher_hide_utilities || !maintenance_app(app))
+        && settings
+            .app_rule(&app.target)
+            .is_none_or(|rule| !rule.hide_from_launcher)
+}
+
 fn merge(saved: &[LauncherTile], apps: &HashMap<String, &LauncherEntry>) -> Vec<LauncherTile> {
     let mut result = saved.to_vec();
     let mut seen = HashSet::new();
@@ -120,15 +160,20 @@ pub fn launcher(
     content.set_opacity(0.6 + 0.4 * progress);
     let _ = light;
     input.search_kind = SearchKind::Apps;
-    let excluded: HashSet<_> = settings
+    let mut excluded: HashSet<_> = settings
         .app_rules
         .iter()
         .filter(|r| r.hide_from_launcher)
         .map(|r| key_of(&r.app))
         .collect();
+    if settings.launcher_hide_utilities {
+        excluded.extend(apps.iter().filter(|a| maintenance_app(a)).map(identity));
+    }
     let map: HashMap<_, _> = apps
         .iter()
-        .filter(|a| is_app(a) && !excluded.contains(&key_of(&a.target)))
+        .filter(|a| {
+            is_app(a) && !excluded.contains(&key_of(&a.target)) && !excluded.contains(&identity(a))
+        })
         .map(|a| (identity(a), a))
         .collect();
     // Cache the merged order; invalidate on catalogue, exclusions or layout edits.
@@ -155,48 +200,94 @@ pub fn launcher(
     });
     let mut changed = false;
     let modal = input.power_menu_open;
-    let editable = !settings.lock_dock_layout && !modal;
-    if modal {
+    let guard_id = Id::new("launcher-modal-dismiss-click");
+    let guarded = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(guard_id).unwrap_or(false));
+    // The pointer release that dismissed a modal cannot launch an app or
+    // activate any control underneath the modal.
+    if guarded && !ui.input(|i| i.pointer.any_down()) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(guard_id));
+    }
+    let blocked = modal || guarded;
+    let editable = !settings.lock_dock_layout && !blocked;
+    if blocked {
         content.disable();
         input.launcher_drag = None;
     }
+    let animate = settings_motion_enabled(settings);
+    let compact = bounds.width() < 520.0;
     let search_rect = Rect::from_center_size(
-        pos2(bounds.center().x, bounds.top() + 30.0),
-        vec2((bounds.width() - 280.0).max(100.0_f32).min(560.0), 52.0),
+        pos2(
+            bounds.center().x,
+            bounds.top() + if compact { 77.0 } else { 29.0 },
+        ),
+        vec2(
+            if compact {
+                bounds.width().max(1.0)
+            } else {
+                (bounds.width() - 290.0).min(620.0)
+            },
+            48.0,
+        ),
     );
     let mut search_ui = sub_ui(&mut content, search_rect);
     let focused = ui.memory(|m| m.has_focus(Id::new("launcher-search")));
-    let focus = ui
-        .ctx()
-        .animate_bool_with_time(Id::new("launcher-search-glow"), focused, 0.15);
-    soft_shadow(search_ui.painter(), search_rect, 26.0, 0.8);
+    let focus = ui.ctx().animate_bool_with_time(
+        Id::new("launcher-search-glow"),
+        focused,
+        if animate { 0.15 } else { 0.0 },
+    );
+    soft_shadow(search_ui.painter(), search_rect, 16.0, 0.8);
+    search_ui.painter().rect_filled(
+        search_rect,
+        16.0,
+        Color32::from_rgba_unmultiplied(25, 30, 43, 220),
+    );
     search_ui
         .painter()
-        .rect_filled(search_rect, 26.0, frost(26 + (focus * 14.0) as u8));
-    search_ui
-        .painter()
-        .rect_stroke(search_rect, 26.0, Stroke::new(1.0_f32, frost(48)));
+        .rect_stroke(search_rect, 16.0, Stroke::new(1.0_f32, frost(55)));
     if focus > 0.0 {
         search_ui.painter().rect_stroke(
             search_rect,
-            26.0,
-            Stroke::new(2.0_f32, ACCENT.gamma_multiply(focus)),
+            16.0,
+            Stroke::new(1.5_f32, ACCENT.gamma_multiply(focus)),
         );
     }
     glyph(
         search_ui.painter(),
-        pos2(search_rect.left() + 24.0, search_rect.center().y),
+        pos2(search_rect.left() + 23.0, search_rect.center().y),
         Icon::Search,
         p.text,
     );
+    let field = Rect::from_min_max(
+        search_rect.min + vec2(43.0, 5.0),
+        search_rect.max - vec2(38.0, 5.0),
+    );
     let search = search_ui.put(
-        search_rect.shrink2(vec2(48.0, 8.0)),
+        field,
         TextEdit::singleline(&mut input.search)
             .frame(false)
-            .font(FontId::proportional(18.0))
+            .font(FontId::proportional(19.0))
+            .vertical_align(Align::Center)
             .id(Id::new("launcher-search"))
-            .hint_text("Search applications"),
+            .hint_text("Find an application")
+            .char_limit(256),
     );
+    let clear = Rect::from_center_size(
+        pos2(search_rect.right() - 19.0, search_rect.center().y),
+        vec2(28.0, 28.0),
+    );
+    let cleared = !input.search.is_empty()
+        && !blocked
+        && search_ui
+            .put(clear, Button::new("×").rounding(10.0).fill(frost(22)))
+            .on_hover_text("Clear search")
+            .clicked();
+    if cleared {
+        input.search.clear();
+        search.request_focus();
+    }
     let close = Rect::from_min_size(
         pos2(bounds.right() - 44.0, bounds.top() + 6.0),
         vec2(44.0, 44.0),
@@ -210,7 +301,7 @@ pub fn launcher(
         )
         .on_hover_text("Close launcher")
         .clicked()
-        && !modal
+        && !blocked
     {
         input.power_menu_open = false;
         input.launcher_drag = None;
@@ -221,7 +312,7 @@ pub fn launcher(
         pos2(bounds.right() - 128.0, bounds.top() + 6.0),
         vec2(76.0, 40.0),
     );
-    if content.put(refresh, Button::new("Refresh")).clicked() {
+    if !blocked && content.put(refresh, Button::new("Refresh")).clicked() {
         out.push(Command::LauncherRefresh);
     }
     if loading {
@@ -233,11 +324,12 @@ pub fn launcher(
             p.text,
         );
     }
-    if input.autofocus && !modal {
+    if input.autofocus && !blocked {
         search.request_focus();
         input.autofocus = false;
     }
-    if search.changed() {
+    if search.changed() || cleared {
+        input.launcher_drag = None;
         input.launcher_page = 0;
         input.launcher_folder = None;
     }
@@ -246,15 +338,21 @@ pub fn launcher(
     let mut ranked: Vec<_> = if searching {
         map.values()
             .copied()
-            .filter_map(|a| crate::search_ranking::app_rank(&a.name, query).map(|rank| (rank, a)))
+            .filter_map(|a| {
+                crate::search_ranking::app_rank(&a.name, query)
+                    .or_else(|| {
+                        crate::search_ranking::app_rank(a.target.file_stem()?.to_str()?, query)
+                    })
+                    .map(|rank| (rank, a))
+            })
             .collect()
     } else {
         Vec::new()
     };
-    ranked.sort_by_cached_key(|(rank, a)| (*rank, a.name.to_lowercase()));
+    ranked.sort_by_cached_key(|(rank, a)| (*rank, a.name.to_lowercase(), identity(a)));
     let matches: Vec<_> = ranked.into_iter().map(|(_, a)| a).collect();
     if searching
-        && !modal
+        && !blocked
         && (search.has_focus() || search.lost_focus())
         && ui.input(|i| i.key_pressed(Key::Enter))
     {
@@ -326,13 +424,13 @@ pub fn launcher(
     });
     let grid = Rect::from_min_max(
         pos2(
-            bounds.left() + 24.0,
-            search_rect.bottom() + if folder.is_some() { 68.0 } else { 24.0 },
+            bounds.left() + 10.0,
+            search_rect.bottom() + if folder.is_some() { 68.0 } else { 30.0 },
         ),
-        pos2(bounds.right() - 24.0, bounds.bottom() - 64.0),
+        pos2(bounds.right() - 10.0, bounds.bottom() - 58.0),
     );
-    let columns = (grid.width() / 150.0).floor().max(1.0_f32) as usize;
-    let rows = (grid.height() / 150.0).floor().max(1.0_f32) as usize;
+    let columns = (grid.width() / 124.0).floor().max(1.0_f32) as usize;
+    let rows = (grid.height() / 120.0).floor().max(1.0_f32) as usize;
     let capacity = columns * rows;
     let visible: Vec<(usize, LauncherTile)> = if searching {
         matches
@@ -366,7 +464,7 @@ pub fn launcher(
     let pages = visible.len().div_ceil(capacity).max(1) + spare;
     input.launcher_page = input.launcher_page.min(pages - 1);
     let delta = ui.input(|i| i.raw_scroll_delta);
-    if !modal
+    if !blocked
         && grid.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or(Pos2::ZERO))
         && delta.x.abs().max(delta.y.abs()) > 3.0
         && input
@@ -421,7 +519,7 @@ pub fn launcher(
     let shown = ui.ctx().animate_value_with_time(
         Id::new("launcher-page-slide"),
         page,
-        if settings.animations { 0.16 } else { 0.0 },
+        if animate { 0.18 } else { 0.0 },
     );
     let slide = vec2(
         (page - shown).clamp(-1.0, 1.0) * 90.0,
@@ -447,16 +545,28 @@ pub fn launcher(
         if matches!(tile, LauncherTile::Empty) {
             continue;
         }
+        // Bind the hit target to the actual application identity, not a
+        // mutable result index (catalogue refreshes can reorder the grid).
+        let tile_id = match tile {
+            LauncherTile::App(id) => Id::new(("launcher-app", folder, id)),
+            _ => Id::new(("launcher-folder", folder, *index)),
+        };
         let r = tiles.interact(
             cell,
-            Id::new(("launcher-grid", folder, *index, searching)),
-            Sense::click_and_drag(),
+            tile_id,
+            if editable && !searching {
+                Sense::click_and_drag()
+            } else {
+                Sense::click()
+            },
         );
         // Ease hover in and out; the icon lifts and grows slightly.
         let lit = r.hovered() || r.dragged() || r.has_focus();
-        let hover = tiles
-            .ctx()
-            .animate_bool_with_time(r.id.with("hover"), lit, 0.08);
+        let hover = tiles.ctx().animate_bool_with_time(
+            r.id.with("hover"),
+            lit,
+            if animate { 0.10 } else { 0.0 },
+        );
         if hover > 0.0 {
             tiles
                 .painter()
@@ -476,7 +586,7 @@ pub fn launcher(
                 .painter()
                 .rect_stroke(cell, 20.0, Stroke::new(1.5_f32, ACCENT));
         }
-        let icon_size = 72.0_f32
+        let icon_size = 66.0_f32
             .min((cell.height() - 44.0).max(8.0))
             .min(cell.width().max(8.0));
         let resting = Rect::from_center_size(
@@ -505,8 +615,13 @@ pub fn launcher(
                         IconShape::Native,
                         out,
                     );
+                    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, !blocked, &app.name));
                     modern_label(tiles.painter(), label, &app.name, p);
-                    if !modal && r.clicked() {
+                    if !blocked
+                        && (r.clicked()
+                            || (r.has_focus()
+                                && tiles.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))))
+                    {
                         launch(app, out);
                     }
                     if editable && !searching {
@@ -574,7 +689,8 @@ pub fn launcher(
                     );
                 }
                 modern_label(tiles.painter(), label, name, p);
-                if !modal && r.clicked() {
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, !blocked, name));
+                if !blocked && r.clicked() {
                     folder = Some(*index);
                     input.launcher_page = 0;
                 }
@@ -831,30 +947,33 @@ pub fn launcher(
         }
     }
     let footer_rect = Rect::from_min_max(pos2(bounds.left(), bounds.bottom() - 44.0), bounds.max);
-    let mut footer = sub_ui(&mut content, footer_rect);
     let before = out.len();
     let button = Rect::from_center_size(
         pos2(bounds.right() - 22.0, bounds.bottom() - 22.0),
         vec2(44.0, 44.0),
     );
-    if footer
-        .put(
-            Rect::from_min_size(footer_rect.min, vec2(92.0, 40.0)),
-            Button::new("Settings").rounding(20.0),
-        )
-        .clicked()
+    // Independent child regions prevent the full-width footer from claiming
+    // the page dots or arrow hit targets registered immediately above.
+    let settings_rect = Rect::from_min_size(footer_rect.min, vec2(90.0, 40.0));
+    if !blocked
+        && !settings_rect.intersects(dots)
+        && sub_ui(&mut content, settings_rect)
+            .put(settings_rect, Button::new("Settings").rounding(14.0))
+            .clicked()
     {
         out.push(Command::Settings);
     }
-    if footer
-        .put(
-            Rect::from_min_size(footer_rect.min + vec2(102.0, 0.0), vec2(144.0, 40.0)),
-            Button::new("Windows settings").rounding(20.0),
-        )
-        .clicked()
+    let windows_rect = Rect::from_min_size(footer_rect.min + vec2(100.0, 0.0), vec2(140.0, 40.0));
+    if !blocked
+        && !windows_rect.intersects(dots)
+        && !windows_rect.intersects(button)
+        && sub_ui(&mut content, windows_rect)
+            .put(windows_rect, Button::new("Windows settings").rounding(14.0))
+            .clicked()
     {
         out.push(Command::Uri(uri::SETTINGS));
     }
+    let mut footer = sub_ui(&mut content, button);
     let power = footer
         .put(button, Button::new("").fill(frost(30)).rounding(22.0))
         .on_hover_text("Power options");
@@ -872,7 +991,7 @@ pub fn launcher(
         [center + vec2(0.0, -11.0), center + vec2(0.0, -1.0)],
         stroke,
     );
-    if !modal && power.clicked() {
+    if !blocked && power.clicked() {
         out.push(Command::PowerMenu);
     }
     if out.len() > before
@@ -894,6 +1013,7 @@ pub fn launcher(
                 })
             {
                 input.power_menu_open = false;
+                ui.ctx().data_mut(|d| d.insert_temp(guard_id, true));
             } else if let Some(action) = {
                 // Solid light menu with black text; the glass tile was unreadable.
                 let mut solid = p;
@@ -933,6 +1053,116 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn maintenance_filter_is_specific_and_can_be_disabled() {
+        let mut settings = Settings::default();
+        for (name, path, hidden) in [
+            ("Uninstall Example", "C:/Example/app.exe", true),
+            ("Example maintenance", "C:/Example/unins001.exe", true),
+            ("Example Setup", "C:/Example/setup.exe", true),
+            ("Remove Background", "C:/Example/removebg.exe", false),
+            ("Uninstallable Game", "C:/Games/play.exe", false),
+        ] {
+            let app = LauncherEntry {
+                name: name.into(),
+                target: PathBuf::from(path),
+                args: String::new(),
+            };
+            assert_eq!(launcher_app_visible(&app, &settings), !hidden);
+        }
+        settings.launcher_hide_utilities = false;
+        let app = LauncherEntry {
+            name: "Uninstall Example".into(),
+            target: PathBuf::from("C:/uninstall.exe"),
+            args: String::new(),
+        };
+        assert!(launcher_app_visible(&app, &settings));
+    }
+
+    #[test]
+    fn single_click_on_an_app_tile_emits_one_launch() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 640.0));
+        let settings = Settings {
+            animations: false,
+            ..Settings::default()
+        };
+        let app = LauncherEntry {
+            name: "Sample application".into(),
+            target: PathBuf::from("C:/Sample/app.exe"),
+            args: String::new(),
+        };
+        let apps = [app];
+        let mut input = PanelInput::default();
+        let mut commands = Vec::new();
+        // Match the first cell's layout with the normal-width toolbar.
+        let bounds = rect.shrink2(vec2(32.0, 24.0));
+        let grid = Rect::from_min_max(
+            pos2(bounds.left() + 10.0, bounds.top() + 29.0 + 24.0 + 30.0),
+            pos2(bounds.right() - 10.0, bounds.bottom() - 58.0),
+        );
+        let columns = (grid.width() / 124.0).floor().max(1.0) as usize;
+        let rows = (grid.height() / 120.0).floor().max(1.0) as usize;
+        let point = grid.min
+            + vec2(
+                grid.width() / columns as f32 / 2.0,
+                grid.height() / rows as f32 / 2.0,
+            );
+        for events in [
+            vec![],
+            vec![Event::PointerMoved(point)],
+            vec![Event::PointerButton {
+                pos: point,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            vec![Event::PointerButton {
+                pos: point,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ] {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(Frame::none())
+                        .show(ctx, |ui| {
+                            launcher(
+                                ui,
+                                rect,
+                                false,
+                                &apps,
+                                &FileSearchResult::default(),
+                                &[],
+                                &settings,
+                                &HashMap::new(),
+                                &mut input,
+                                false,
+                                None,
+                                &mut commands,
+                            );
+                        });
+                },
+            );
+        }
+        assert_eq!(
+            commands
+                .iter()
+                .filter(
+                    |cmd| matches!(cmd, Command::Launch { target, .. } if target == &apps[0].target)
+                )
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn saved_folder_members_are_not_duplicated() {
         let app = LauncherEntry {
@@ -1021,19 +1251,25 @@ pub fn preload_launcher_wallpaper(ctx: &Context) {
             std::thread::spawn(move || {
                 let result = (|| {
                     let path = wallpaper_path()?;
-                    let stamp = std::fs::metadata(&path)
-                        .ok()
-                        .and_then(|m| m.modified().ok());
+                    let metadata = std::fs::metadata(&path).ok()?;
+                    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+                        return None;
+                    }
+                    let stamp = metadata.modified().ok();
                     let source = (path, stamp);
                     if previous.as_ref() == Some(&source) {
                         return None;
                     }
-                    let decoded = image::ImageReader::open(&source.0)
+                    let mut reader = image::ImageReader::open(&source.0)
                         .ok()?
                         .with_guessed_format()
-                        .ok()?
-                        .decode()
                         .ok()?;
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(8192);
+                    limits.max_image_height = Some(8192);
+                    limits.max_alloc = Some(192 * 1024 * 1024);
+                    reader.limits(limits);
+                    let decoded = reader.decode().ok()?;
                     let blurred = decoded.thumbnail(960, 960).blur(18.0).to_rgb8();
                     let size = [blurred.width() as usize, blurred.height() as usize];
                     Some((

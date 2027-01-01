@@ -18,6 +18,7 @@ mod changelog_ui;
 mod desktop_settings;
 #[path = "ui/launcher_grid.rs"]
 mod launcher_grid;
+pub(crate) use launcher_grid::launcher_app_visible;
 pub use launcher_grid::{launcher, preload_launcher_wallpaper};
 #[path = "ui/general_settings.rs"]
 mod general_settings;
@@ -167,6 +168,8 @@ impl PanelInput {
 /// An intent produced by the UI for the caller to execute.
 #[derive(Clone, Debug)]
 pub enum Command {
+    OpenCalendar,
+    OpenWindowsWidgets,
     Volume(f32),
     Mute,
     Brightness(u8),
@@ -322,7 +325,7 @@ impl Palette {
                 p.panel = Color32::from_rgb(30, 30, 32);
                 p.tile = Color32::from_rgb(44, 44, 46);
                 p.border = Color32::from_rgb(60, 65, 74);
-                p.text = Color32::WHITE;
+                p.text = Color32::from_rgb(224, 227, 232);
                 p.muted = Color32::from_rgb(173, 181, 195);
             }
             return p;
@@ -343,7 +346,7 @@ impl Palette {
                 panel: Color32::from_rgb(22, 24, 28),
                 tile: Color32::from_rgb(31, 34, 39),
                 border: Color32::from_rgb(49, 53, 60),
-                text: Color32::from_rgb(238, 240, 243),
+                text: Color32::from_rgb(224, 227, 232),
                 muted: Color32::from_rgb(173, 178, 186),
                 accent: Color32::from_rgb(122, 169, 237),
                 on_accent: Color32::from_rgb(20, 28, 40),
@@ -570,29 +573,6 @@ fn focus_ring(painter: &Painter, rect: Rect, rounding: f32, p: Palette) {
 /// A compact, GPU-painted glass material. No wallpaper capture, screen-sized
 /// texture, or software blur. The existing native acrylic surface supplies
 /// true background blur when supported; these layers also work without it.
-pub(crate) fn paced_fraction(
-    ctx: &Context,
-    id: Id,
-    target: bool,
-    enabled: bool,
-    interval: std::time::Duration,
-) -> f32 {
-    let target = if target { 1.0_f32 } else { 0.0 };
-    let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.1);
-    let prior = ctx.data_mut(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
-    let mut next = if enabled {
-        prior + (target - prior) * (1.0 - (-dt * 24.0).exp())
-    } else {
-        target
-    };
-    if (target - next).abs() < 0.015 {
-        next = target;
-    } else {
-        ctx.request_repaint_after(interval);
-    }
-    ctx.data_mut(|d| d.insert_temp(id, next));
-    next
-}
 pub(crate) fn glass_pointer_light(
     p: &Painter,
     r: Rect,
@@ -632,6 +612,175 @@ pub(crate) fn glass_pointer_light(
         );
     }
 }
+/// Studio's palette and shallow rim are shared by both real docks and the
+/// settings preview. No new textures, image processing or native surfaces.
+pub(crate) fn dock_base_rgb(light: bool, style: crate::settings::DockStyle) -> [u8; 3] {
+    if style == crate::settings::DockStyle::Modern {
+        if light {
+            [230, 234, 238]
+        } else {
+            [35, 39, 45]
+        }
+    } else if light {
+        [237, 241, 247]
+    } else {
+        [33, 37, 47]
+    }
+}
+
+/// Studio is a glass-like tinted material even without optional native
+/// blur. 100% remains opaque; custom opacity values and colors are honored.
+pub(crate) fn studio_tint_alpha(opacity: u8) -> u8 {
+    let t = f32::from(opacity.clamp(60, 100) - 60) / 40.0;
+    (108.0 + 147.0 * t * t).round() as u8
+}
+
+pub(crate) fn paint_studio_dock(p: &Painter, rect: Rect, radius: f32, fill: Color32, light: bool) {
+    if !rect.is_positive() {
+        return;
+    }
+    p.rect_filled(rect, radius, fill);
+    p.rect_stroke(
+        rect.shrink(0.55),
+        (radius - 0.55).max(0.0),
+        Stroke::new(
+            1.0_f32,
+            if light {
+                Color32::from_black_alpha(48)
+            } else {
+                Color32::from_white_alpha(78)
+            },
+        ),
+    );
+    // A thin restrained edge highlight, rather than a thick double rim.
+    let inset = radius.max(5.0) + 2.0;
+    let ink = Color32::from_white_alpha(if light { 160 } else { 65 });
+    if rect.width() >= rect.height() && rect.width() > inset * 2.0 {
+        p.line_segment(
+            [
+                pos2(rect.left() + inset, rect.top() + 2.0),
+                pos2(rect.right() - inset, rect.top() + 2.0),
+            ],
+            Stroke::new(0.8_f32, ink),
+        );
+    } else if rect.height() > inset * 2.0 {
+        p.line_segment(
+            [
+                pos2(rect.left() + 2.0, rect.top() + inset),
+                pos2(rect.left() + 2.0, rect.bottom() - inset),
+            ],
+            Stroke::new(0.8_f32, ink),
+        );
+    }
+}
+
+/// A single simple group divider. No extra utility background or texture.
+pub(crate) fn studio_group_divider(
+    p: &Painter,
+    panel: Rect,
+    axis: f32,
+    vertical: bool,
+    ink: Color32,
+) {
+    let (start, end) = if vertical {
+        (
+            pos2(panel.left() + panel.width() * 0.18, axis),
+            pos2(panel.right() - panel.width() * 0.18, axis),
+        )
+    } else {
+        (
+            pos2(axis, panel.top() + panel.height() * 0.18),
+            pos2(axis, panel.bottom() - panel.height() * 0.18),
+        )
+    };
+    if panel.contains(start) && panel.contains(end) {
+        p.line_segment([start, end], Stroke::new(1.0_f32, ink.gamma_multiply(0.26)));
+    }
+}
+
+/// Original DesktopUI six-cell launcher. The existing start action and
+/// keyboard shortcut remain unchanged, including on secondary displays.
+pub(crate) fn studio_launcher(p: &Painter, rect: Rect, light: bool, active: bool) {
+    let side = (rect.width().min(rect.height()) - 3.0).clamp(0.0, 40.0);
+    if side < 8.0 {
+        return;
+    }
+    let c = rect.center();
+    let chip = Rect::from_center_size(c, Vec2::splat(side));
+    let ink = if light {
+        Color32::from_rgb(35, 82, 134)
+    } else {
+        Color32::from_rgb(167, 203, 245)
+    };
+    let fill = if active {
+        ink.gamma_multiply(0.24)
+    } else {
+        ink.gamma_multiply(0.13)
+    };
+    p.rect_filled(chip, side * 0.30, fill);
+    p.rect_stroke(
+        chip.shrink(0.5),
+        side * 0.30,
+        Stroke::new(0.8_f32, ink.gamma_multiply(0.45)),
+    );
+    let step = side * 0.22;
+    let cell = side * 0.15;
+    for row in [0.0_f32, 1.0] {
+        for col in [0.0_f32, 1.0, 2.0] {
+            let at = c + vec2((col - 1.0) * step, (row - 0.5) * step);
+            p.rect_filled(
+                Rect::from_center_size(at, Vec2::splat(cell)),
+                cell * 0.28,
+                ink,
+            );
+        }
+    }
+}
+
+/// One lightweight highlight, shared by both dock renderers. The art and
+/// its hit rectangle are not scaled independently of the dock layout.
+pub(crate) fn studio_app_highlight(
+    p: &Painter,
+    art: Rect,
+    panel: Rect,
+    ink: Color32,
+    hover: f32,
+    focus: f32,
+    alpha: f32,
+) {
+    let strength = hover.max(focus * 0.85) * alpha;
+    if strength <= 0.01 {
+        return;
+    }
+    let tile = art.expand(2.0).intersect(panel.shrink(2.0));
+    if tile.is_positive() {
+        p.rect_filled(tile, 9.0, ink.gamma_multiply(strength * 0.10));
+        if strength > 0.10 {
+            p.rect_stroke(
+                tile,
+                9.0,
+                Stroke::new(0.75_f32, ink.gamma_multiply(strength * 0.13)),
+            );
+        }
+    }
+}
+
+pub(crate) fn studio_running_marker(
+    p: &Painter,
+    center: Pos2,
+    _vertical: bool,
+    focus: f32,
+    color: Color32,
+    alpha: f32,
+) {
+    let focus = focus.clamp(0.0, 1.0);
+    p.circle_filled(
+        center,
+        1.65 + 0.65 * focus,
+        color.gamma_multiply(alpha * (0.62 + 0.38 * focus)),
+    );
+}
+
 pub(crate) fn glass_surface(
     p: &Painter,
     rect: Rect,
@@ -1169,7 +1318,15 @@ fn tile(ui: &mut Ui, rect: Rect, p: Palette, t: Tile<'_>, out: &mut Vec<Command>
         painter,
         c,
         icon,
-        if active { Color32::WHITE } else { p.text },
+        if active {
+            if matches!(icon, Icon::Airplane | Icon::Moon) {
+                Color32::WHITE
+            } else {
+                p.on_accent
+            }
+        } else {
+            p.text
+        },
     );
     let labels = Rect::from_min_max(
         pos2(rect.left() + 43., rect.top()),
@@ -1285,7 +1442,6 @@ const MEDIA_MAX_SLOT: f32 = 440.0;
 pub(crate) struct MediaTextWidths {
     pub dock_title: f32,
     pub dock_artist: f32,
-    pub topbar: f32,
 }
 
 pub(crate) fn measure_media_text(
@@ -1307,10 +1463,6 @@ pub(crate) fn measure_media_text(
         crate::platform::media::fit_artist_source(&media.artist, &media.source_name, |s| {
             s.chars().count() <= MAX_LABEL_CHARS
         });
-    let top_artist =
-        crate::platform::media::fit_artist_source(&media.artist, &media.source_name, |s| {
-            s.encode_utf16().count() <= 62
-        });
     // Layout only: this painter never submits a visible shape.
     let painter = Painter::new(
         ctx.clone(),
@@ -1326,8 +1478,6 @@ pub(crate) fn measure_media_text(
     MediaTextWidths {
         dock_title: measure(&title, 13.0),
         dock_artist: measure(&artist, 10.5),
-        // Native and compatibility TopBar render title/artist at 12/10 DIP.
-        topbar: measure(&title, 12.0).max(measure(&top_artist, 10.0)),
     }
 }
 
@@ -1580,7 +1730,16 @@ pub fn media_strip(
     media: &crate::platform::media::NowPlaying,
     artwork: Option<&TextureHandle>,
 ) -> Option<MediaStripAction> {
-    paint_media_strip(ui, rect, light, media, artwork, false)
+    paint_media_strip(ui, rect, light, media, artwork, false, None, None)
+}
+
+/// Only the currently visible outgoing metadata/texture, shared with
+/// the compact notch. Playback buttons always use the current live session.
+pub(crate) struct HubSongTransition {
+    pub labels: std::sync::Arc<(String, String)>,
+    pub artwork: Option<TextureHandle>,
+    pub progress: f32,
+    pub lightweight: bool,
 }
 
 fn paint_media_strip(
@@ -1590,18 +1749,25 @@ fn paint_media_strip(
     media: &crate::platform::media::NowPlaying,
     artwork: Option<&TextureHandle>,
     popup: bool,
+    custom_palette: Option<Palette>,
+    song_swap: Option<(&HubSongTransition, f32)>,
 ) -> Option<MediaStripAction> {
     use crate::platform::media::Action;
     let layout = if popup {
-        MediaLayout::with_artwork(rect.shrink2(vec2(6., 4.)), 48.)?
+        MediaLayout::with_artwork(
+            rect.shrink2(vec2(6., 4.)),
+            if custom_palette.is_some() { 60.0 } else { 48.0 },
+        )?
     } else {
         MediaLayout::new(rect)?
     };
-    let palette = if popup {
-        quick_palette(light)
-    } else {
-        Palette::new(light)
-    };
+    let palette = custom_palette.unwrap_or_else(|| {
+        if popup {
+            quick_palette(light)
+        } else {
+            Palette::new(light)
+        }
+    });
     let mut child = sub_ui(ui, rect);
     let painter = child.painter();
     if popup {
@@ -1636,55 +1802,134 @@ fn paint_media_strip(
         .next()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(media.source_name.as_str());
-    if let Some(area) = layout.artwork {
-        painter.rect_filled(area, 7.0, palette.tile);
-        if let Some(texture) = artwork {
-            let [w, h] = texture.size();
-            let scale = (area.width() / w.max(1) as f32).min(area.height() / h.max(1) as f32);
-            let image =
-                Rect::from_center_size(area.center(), vec2(w as f32 * scale, h as f32 * scale));
-            painter.image(
-                texture.id(),
-                image,
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::WHITE,
+    let label = |painter: &Painter, rect: Rect, value: &str, size: f32, color: Color32| {
+        if custom_palette.is_none() {
+            fitted(painter, rect, value, size, color);
+        } else if rect.is_positive() {
+            let painter = painter.with_clip_rect(rect);
+            let bounded: String = value.chars().take(MAX_LABEL_CHARS).collect();
+            let mut job = eframe::egui::text::LayoutJob::simple_singleline(
+                bounded,
+                FontId::proportional(size),
+                color,
             );
-        } else {
-            let c = area.center();
-            let k = area.width().min(area.height()) / 36.0;
-            painter.circle_filled(c + vec2(-3., 6.) * k, 4.0 * k, palette.muted);
-            painter.line_segment(
-                [c + vec2(0., 6.) * k, c + vec2(0., -8.) * k],
-                Stroke::new(2.3 * k, palette.muted),
-            );
-            painter.line_segment(
-                [c + vec2(0., -8.) * k, c + vec2(8., -5.) * k],
-                Stroke::new(2.3 * k, palette.muted),
+            job.wrap = eframe::egui::text::TextWrapping::truncate_at_width(rect.width());
+            let galley = painter.layout_job(job);
+            painter.galley(
+                pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
+                galley,
+                color,
             );
         }
-    }
-    if let Some(r) = layout.title {
-        fitted(painter, r, title, 13.0, palette.text);
-    }
-    if let Some(r) = layout.artist {
-        if popup {
-            fitted(painter, r, artist, 10.5, palette.muted);
-        } else {
-            let font = FontId::proportional(10.5);
-            let attribution = crate::platform::media::fit_artist_source(
-                &media.artist,
-                &media.source_name,
-                |label| {
-                    label.chars().count() <= MAX_LABEL_CHARS
-                        && painter
-                            .layout_no_wrap(label.to_owned(), font.clone(), palette.muted)
-                            .size()
-                            .x
-                            <= r.width()
-                },
-            );
-            fitted(painter, r, &attribution, 10.5, palette.muted);
+    };
+    let details = |painter: &Painter,
+                   title: &str,
+                   artist: &str,
+                   artwork: Option<&TextureHandle>,
+                   offset: f32| {
+        if let Some(area) = layout.artwork.map(|r| r.translate(vec2(0.0, offset))) {
+            painter.rect_filled(area, 7.0, palette.tile);
+            if let Some(texture) = artwork {
+                let [w, h] = texture.size();
+                let scale = (area.width() / w.max(1) as f32).min(area.height() / h.max(1) as f32);
+                let image =
+                    Rect::from_center_size(area.center(), vec2(w as f32 * scale, h as f32 * scale));
+                painter.image(
+                    texture.id(),
+                    image,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                let c = area.center();
+                let k = area.width().min(area.height()) / 36.0;
+                painter.circle_filled(c + vec2(-3., 6.) * k, 4.0 * k, palette.muted);
+                painter.line_segment(
+                    [c + vec2(0., 6.) * k, c + vec2(0., -8.) * k],
+                    Stroke::new(2.3 * k, palette.muted),
+                );
+                painter.line_segment(
+                    [c + vec2(0., -8.) * k, c + vec2(8., -5.) * k],
+                    Stroke::new(2.3 * k, palette.muted),
+                );
+            }
         }
+        if let Some(r) = layout.title.map(|r| r.translate(vec2(0.0, offset))) {
+            label(
+                painter,
+                r,
+                title,
+                if custom_palette.is_some() { 14.0 } else { 13.0 },
+                palette.text,
+            );
+        }
+        if let Some(r) = layout.artist.map(|r| r.translate(vec2(0.0, offset))) {
+            if popup {
+                label(
+                    painter,
+                    r,
+                    artist,
+                    if custom_palette.is_some() { 11.5 } else { 10.5 },
+                    palette.muted,
+                );
+            } else {
+                let font = FontId::proportional(10.5);
+                let attribution = crate::platform::media::fit_artist_source(
+                    &media.artist,
+                    &media.source_name,
+                    |label| {
+                        label.chars().count() <= MAX_LABEL_CHARS
+                            && painter
+                                .layout_no_wrap(label.to_owned(), font.clone(), palette.muted)
+                                .size()
+                                .x
+                                <= r.width()
+                    },
+                );
+                fitted(painter, r, &attribution, 10.5, palette.muted);
+            }
+        }
+    };
+    if let Some((swap, parent_opacity)) = song_swap.filter(|(swap, _)| swap.progress < 1.0) {
+        let t = swap.progress.clamp(0.0, 1.0);
+        let mut draw = |title: &str,
+                        artist: &str,
+                        artwork: Option<&TextureHandle>,
+                        alpha: f32,
+                        offset: f32| {
+            if alpha <= 0.001 {
+                return;
+            }
+            let mut layer = child.new_child(UiBuilder::new().max_rect(rect));
+            layer.set_clip_rect(layer.clip_rect().intersect(rect));
+            layer.set_opacity(parent_opacity * alpha);
+            details(layer.painter(), title, artist, artwork, offset);
+        };
+        if swap.lightweight {
+            let alpha = 0.72 + 0.28 * (2.0 * t - 1.0).abs();
+            if t < 0.5 {
+                draw(
+                    &swap.labels.0,
+                    &swap.labels.1,
+                    swap.artwork.as_ref(),
+                    alpha,
+                    0.0,
+                );
+            } else {
+                draw(title, artist, artwork, alpha, 0.0);
+            }
+        } else {
+            draw(
+                &swap.labels.0,
+                &swap.labels.1,
+                swap.artwork.as_ref(),
+                1.0 - t,
+                -4.0 * t,
+            );
+            draw(title, artist, artwork, t, 4.0 * (1.0 - t));
+        }
+    } else {
+        details(child.painter(), title, artist, artwork, 0.0);
     }
 
     // The artwork, title and artist/source line form one precise open-app
@@ -1978,7 +2223,7 @@ pub(crate) fn quick_with_preferences(
         }
         let card = l.media_rect(bounds);
         if let Some(media) = media {
-            match paint_media_strip(ui, card, light, media, artwork, true) {
+            match paint_media_strip(ui, card, light, media, artwork, true, None, None) {
                 Some(MediaStripAction::Transport(action)) => Some(action),
                 _ => None,
             }
@@ -2033,6 +2278,856 @@ pub(crate) fn quick_with_preferences(
             render(&mut child, r)
         })
         .inner
+}
+
+/// The expanded notch uses the existing worker-backed controls, not simulated
+/// toggles or a second settings implementation.
+pub(crate) const HUB_WIDTH: f32 = crate::settings::NOTCH_PANEL_WIDTH as f32;
+const HUB_GAP: f32 = 8.0;
+const HUB_HEADER: f32 = 38.0;
+
+fn hub_tile_height(tile: crate::settings::HubTile) -> f32 {
+    use crate::settings::HubTile::*;
+    match tile {
+        Media => 82.0,
+        Wifi | Bluetooth | Notifications | NightLight => 56.0,
+        Brightness => 67.0,
+        Volume => 98.0,
+        Battery => 54.0,
+        Actions => 38.0,
+    }
+}
+
+/// The reveal envelope tracks the enabled blocks, not an arbitrarily tall
+/// fixed panel. Narrow/high-DPI displays stack compact blocks and scroll.
+pub(crate) fn hub_panel_height(width: f32, preferences: &Settings) -> f32 {
+    let inset = 16.0_f32.min(width * 0.065);
+    let two_columns = width - 2.0 * inset >= 300.0;
+    let mut tiles = preferences
+        .hub_tile_order
+        .iter()
+        .copied()
+        .filter(|tile| preferences.hub_tile_visible(*tile))
+        .peekable();
+    let mut height = 0.0;
+    while let Some(tile) = tiles.next() {
+        if two_columns && tile.compact() && tiles.peek().is_some_and(|next| next.compact()) {
+            tiles.next();
+        }
+        height += hub_tile_height(tile) + HUB_GAP;
+    }
+    (height + HUB_HEADER + 35.0).clamp(132.0, 760.0)
+}
+
+#[cfg(test)]
+#[test]
+fn hub_height_respects_layout_and_compact_rows() {
+    use crate::settings::HubTile;
+    let mut settings = Settings::default();
+    settings.widget_media = true;
+    settings.cc_night_light = true;
+    settings.cc_display = true;
+    settings.cc_sound = true;
+    settings.widget_battery = true;
+    settings.hub_tile_order = HubTile::ALL.to_vec();
+    settings.hub_hidden_tiles.clear();
+    let wide = hub_panel_height(HUB_WIDTH, &settings);
+    assert!(wide >= 540.0 && wide < 610.0);
+    assert!(hub_panel_height(255.0, &settings) > wide);
+    settings.hub_hidden_tiles = HubTile::ALL.to_vec();
+    assert_eq!(hub_panel_height(HUB_WIDTH, &settings), 132.0);
+    settings
+        .hub_hidden_tiles
+        .retain(|tile| *tile != HubTile::Wifi && *tile != HubTile::Bluetooth);
+    assert_eq!(
+        hub_panel_height(255.0, &settings) - hub_panel_height(HUB_WIDTH, &settings),
+        64.0
+    );
+}
+
+fn hub_card(ui: &Ui, r: Rect, p: Palette) {
+    ui.painter().rect_filled(r, 13.0, p.tile);
+    // One faint perimeter, not the nested heavy outlines of the old panel.
+    ui.painter().rect_stroke(
+        r.shrink(0.5),
+        13.0,
+        Stroke::new(0.7_f32, p.border.gamma_multiply(0.24)),
+    );
+}
+
+fn hub_button(
+    ui: &mut Ui,
+    r: Rect,
+    p: Palette,
+    id: &str,
+    label: &str,
+    tip: &str,
+    enabled: bool,
+    icon: Option<Icon>,
+) -> bool {
+    if !r.is_positive() {
+        return false;
+    }
+    let response = ui.interact(
+        r,
+        ui.make_persistent_id(("hub-action", id)),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let enabled = enabled && ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, tip));
+    let painter = ui.painter();
+    painter.rect_filled(
+        r,
+        10.0,
+        if response.hovered() && enabled {
+            p.border.gamma_multiply(0.58)
+        } else {
+            quick_icon_background(p)
+        },
+    );
+    let color = if enabled {
+        p.text
+    } else {
+        p.muted.gamma_multiply(0.65)
+    };
+    let mut text_rect = r.shrink2(vec2(10.0, 2.0));
+    if let Some(icon) = icon {
+        let center = if label.is_empty() {
+            r.center()
+        } else {
+            pos2(r.left() + 17.0, r.center().y)
+        };
+        glyph(painter, center, icon, color);
+        if !label.is_empty() {
+            text_rect.min.x = r.left() + 32.0;
+        }
+    }
+    if !label.is_empty() {
+        if label == "×" || label == "‹" {
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(20.0),
+                color,
+            );
+        } else {
+            fitted(painter, text_rect, label, 12.0, color);
+        }
+    }
+    if response.has_focus() && enabled {
+        focus_ring(painter, r, 10.0, p);
+    }
+    let clicked = enabled && settings_activated(ui, &response);
+    response
+        .on_hover_cursor(if enabled {
+            CursorIcon::PointingHand
+        } else {
+            CursorIcon::Default
+        })
+        .on_hover_text(tip);
+    clicked
+}
+
+fn hub_control_tile(ui: &mut Ui, p: Palette, t: Tile<'_>, out: &mut Vec<Command>) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+    hub_card(ui, r, p);
+    let Tile {
+        id,
+        icon,
+        name,
+        subtitle,
+        active,
+        enabled,
+        main,
+        details,
+    } = t;
+    let split = details.is_some() && r.width() >= 108.0;
+    let main_rect = if split {
+        Rect::from_min_max(r.min, pos2(r.right() - 29.0, r.bottom()))
+    } else {
+        r
+    };
+    let enabled = enabled && ui.is_enabled();
+    let response = ui.interact(
+        main_rect,
+        Id::new(("hub-tile", id)),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| {
+        WidgetInfo::labeled(WidgetType::Button, enabled, format!("{name}, {subtitle}"))
+    });
+    let painter = ui.painter();
+    if response.hovered() && enabled {
+        painter.rect_filled(main_rect.shrink(2.0), 11.0, quick_hover(p));
+    }
+    let c = pos2(r.left() + 23.0, r.center().y);
+    painter.rect_filled(
+        Rect::from_center_size(c, vec2(31.0, 31.0)),
+        10.0,
+        if active {
+            p.accent
+        } else {
+            quick_icon_background(p)
+        },
+    );
+    glyph(painter, c, icon, if active { p.on_accent } else { p.text });
+    let labels = Rect::from_min_max(
+        pos2(r.left() + 45.0, r.top()),
+        pos2(main_rect.right() - 5.0, r.bottom()),
+    );
+    fitted(painter, line_rect(labels, -8.0), name, 13.0, p.text);
+    fitted(painter, line_rect(labels, 8.0), subtitle, 11.0, p.muted);
+    if response.has_focus() && enabled {
+        focus_ring(painter, main_rect.shrink(2.0), 11.0, p);
+    }
+    if response.clicked() && enabled {
+        out.push(main);
+    }
+    response.on_hover_text(format!("{name} · {subtitle}"));
+    if split {
+        if let Some(details) = details {
+            let hit = Rect::from_min_max(
+                pos2(main_rect.right(), r.top() + 5.0),
+                pos2(r.right() - 4.0, r.bottom() - 5.0),
+            );
+            if hub_button(
+                ui,
+                hit,
+                p,
+                &format!("{id}-details"),
+                "",
+                &format!("Open {name} device menu"),
+                enabled,
+                Some(Icon::Chevron),
+            ) {
+                out.push(details);
+            }
+        }
+    }
+}
+
+enum HubSliderFooter<'a> {
+    Display,
+    Audio {
+        muted: bool,
+        device: &'a str,
+        available: bool,
+    },
+}
+
+fn hub_slider(
+    ui: &mut Ui,
+    p: Palette,
+    id: &'static str,
+    label: &'static str,
+    icon: Icon,
+    current: Option<u8>,
+    footer: HubSliderFooter<'_>,
+    out: &mut Vec<Command>,
+) -> Option<u8> {
+    let audio = matches!(&footer, HubSliderFooter::Audio { .. });
+    let (r, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), if audio { 98.0 } else { 67.0 }),
+        Sense::hover(),
+    );
+    hub_card(ui, r, p);
+    let c = pos2(r.left() + 22.0, r.top() + 19.0);
+    glyph(ui.painter(), c, icon, p.text);
+    fitted(
+        ui.painter(),
+        Rect::from_min_max(
+            pos2(r.left() + 40.0, r.top() + 6.0),
+            pos2(r.right() - 58.0, r.top() + 32.0),
+        ),
+        label,
+        13.0,
+        p.text,
+    );
+    if let Some(value) = current {
+        ui.painter().text(
+            pos2(r.right() - 12.0, r.top() + 19.0),
+            Align2::RIGHT_CENTER,
+            format!("{value}%"),
+            FontId::proportional(13.0),
+            p.muted,
+        );
+    }
+    let track = Rect::from_min_max(
+        pos2(r.left() + 12.0, r.top() + 34.0),
+        pos2(r.right() - 12.0, r.top() + 58.0),
+    );
+    let changed = if let Some(mut value) = current {
+        // Keep the standard egui slider widget: keyboard, accessibility and
+        // pointer input all continue to use the same real value.
+        let mut child = sub_ui(ui, track);
+        child.spacing_mut().slider_width = track.width().max(1.0);
+        child.spacing_mut().interact_size.y = 22.0;
+        let v = child.visuals_mut();
+        v.slider_trailing_fill = true;
+        v.selection.bg_fill = p.accent;
+        v.selection.stroke.color = p.on_accent;
+        v.widgets.inactive.bg_fill = quick_icon_background(p);
+        v.widgets.inactive.weak_bg_fill = quick_icon_background(p);
+        v.widgets.noninteractive.bg_fill = quick_icon_background(p);
+        v.widgets.noninteractive.weak_bg_fill = quick_icon_background(p);
+        for style in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+        ] {
+            style.fg_stroke = Stroke::new(1.5_f32, p.text);
+            style.bg_stroke = Stroke::new(0.75_f32, p.border);
+            style.rounding = Rounding::same(9.0);
+        }
+        v.widgets.hovered.bg_fill = p.border;
+        v.widgets.active.bg_fill = p.accent;
+        v.widgets.active.fg_stroke.color = p.on_accent;
+        let response = child
+            .push_id(id, |ui| {
+                ui.add(Slider::new(&mut value, 0..=100).show_value(false))
+            })
+            .inner;
+        response.widget_info(|| {
+            WidgetInfo::labeled(
+                WidgetType::Slider,
+                child.is_enabled(),
+                format!("{label}: {value}%"),
+            )
+        });
+        (response.changed() && child.is_enabled()).then_some(value)
+    } else {
+        if !audio {
+            if hub_button(
+                ui,
+                track,
+                p,
+                "display-settings",
+                "Open display settings",
+                "Brightness control is unavailable for this display; open Windows Display Settings",
+                true,
+                None,
+            ) {
+                out.push(Command::Uri(uri::DISPLAY));
+            }
+        } else {
+            fitted(
+                ui.painter(),
+                track,
+                "Audio output unavailable",
+                12.0,
+                p.muted,
+            );
+        }
+        None
+    };
+    if let HubSliderFooter::Audio {
+        muted,
+        device,
+        available,
+    } = footer
+    {
+        let bottom = Rect::from_min_max(
+            pos2(r.left() + 10.0, r.top() + 65.0),
+            pos2(r.right() - 10.0, r.bottom() - 8.0),
+        );
+        let mute = Rect::from_min_size(
+            bottom.min,
+            vec2(70.0_f32.min(bottom.width() * 0.40), bottom.height()),
+        );
+        let output = Rect::from_min_max(pos2(mute.right() + 6.0, bottom.top()), bottom.max);
+        if hub_button(
+            ui,
+            mute,
+            p,
+            "mute",
+            if muted { "Unmute" } else { "Mute" },
+            if muted { "Unmute audio" } else { "Mute audio" },
+            available,
+            None,
+        ) {
+            out.push(Command::Mute);
+        }
+        if hub_button(
+            ui,
+            output,
+            p,
+            "audio-output",
+            device,
+            &format!("Audio output: {device} · Open Windows Sound Settings"),
+            true,
+            Some(Icon::Volume),
+        ) {
+            out.push(Command::Uri(uri::SOUND));
+        }
+    }
+    changed
+}
+
+fn hub_palette(preferences: &Settings, background: [u8; 3], tile: [u8; 3]) -> Palette {
+    use crate::settings::{blend_rgb, muted_rgb, readable_rgb, visible_accent_rgb};
+    let color = |rgb: [u8; 3]| Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let text = readable_rgb(background);
+    let accent = visible_accent_rgb(preferences.hub_accent, background);
+    Palette {
+        panel: color(background),
+        tile: color(tile),
+        border: color(blend_rgb(background, text, 0.30)),
+        text: color(text),
+        muted: color(muted_rgb(background)),
+        accent: color(accent),
+        on_accent: color(readable_rgb(accent)),
+        danger: color(visible_accent_rgb([225, 74, 72], background)),
+    }
+}
+
+pub(crate) fn activity_controls(
+    ui: &mut Ui,
+    rect: Rect,
+    state: State<'_>,
+    preferences: &Settings,
+    selected_display: bool,
+    media: Option<&crate::platform::media::NowPlaying>,
+    artwork: Option<&TextureHandle>,
+    reveal: f32,
+    lightweight: bool,
+    interactive: bool,
+    song_swap: Option<&HubSongTransition>,
+    out: &mut Vec<Command>,
+) -> Option<crate::platform::media::Action> {
+    use crate::settings::{blend_rgb, opaque_rgb};
+    let background = preferences.hub_background_rgb();
+    let tile = opaque_rgb(preferences.hub_tile);
+    // When the panel and notch use separate colors, blend the background
+    // during the morph rather than flashing the new color on the first frame.
+    let t = ((reveal - 0.12) / 0.64).clamp(0.0, 1.0);
+    let mix = t * t * (3.0 - 2.0 * t);
+    let tint = opaque_rgb(blend_rgb(
+        preferences.notch_background_rgb(),
+        background,
+        mix,
+    ));
+    let notch_alpha = f32::from(crate::settings::notch_opacity_alpha(
+        preferences.notch_opacity,
+    ));
+    let hub_alpha = f32::from(crate::settings::notch_opacity_alpha(
+        preferences.hub_opacity,
+    ));
+    let alpha = (notch_alpha + (hub_alpha - notch_alpha) * mix)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let surface = Color32::from_rgba_unmultiplied(tint[0], tint[1], tint[2], alpha);
+    ui.painter().rect_filled(rect, 0.0, surface);
+    // Start with only the already-visible compact surface. Delay the
+    // widget tree, media card and scroll measurement until there is room;
+    // the first animation frames need only one background quad.
+    let (start, span) = if lightweight {
+        (0.52, 0.38)
+    } else {
+        (0.38, 0.48)
+    };
+    if reveal < start {
+        return None;
+    }
+    let p = hub_palette(preferences, background, tile);
+    let tile_p = hub_palette(preferences, tile, tile);
+    let t = ((reveal - start) / span).clamp(0.0, 1.0);
+    let fade = t * t * (3.0 - 2.0 * t);
+    let inset = 16.0_f32.min(rect.width() * 0.065);
+    let content_rect = rect.shrink2(vec2(inset, 13.0));
+    if content_rect.width() < 90.0 || content_rect.height() < HUB_HEADER + 14.0 {
+        return None;
+    }
+    // Independent header and scroll viewport. The right-hand actions cannot
+    // consume the parent's layout or overlap the first media row.
+    let header = Rect::from_min_size(content_rect.min, vec2(content_rect.width(), HUB_HEADER));
+    let viewport = Rect::from_min_max(
+        pos2(content_rect.left(), header.bottom() + 8.0),
+        content_rect.max,
+    );
+    let mut header_ui = sub_ui(ui, header);
+    if !interactive {
+        header_ui.disable();
+    }
+    header_ui.set_opacity(fade);
+    let close = Rect::from_center_size(
+        pos2(header.right() - 16.0, header.center().y),
+        vec2(32.0, 32.0),
+    );
+    let layout_width = if header.width() >= 270.0 { 83.0 } else { 32.0 };
+    let layout = Rect::from_min_size(
+        pos2(close.left() - 6.0 - layout_width, close.top()),
+        vec2(layout_width, close.height()),
+    );
+    fitted(
+        header_ui.painter(),
+        Rect::from_min_max(header.min, pos2(layout.left() - 8.0, header.bottom())),
+        "Control Center",
+        20.0,
+        p.text,
+    );
+    if hub_button(
+        &mut header_ui,
+        layout,
+        p,
+        "layout",
+        if layout_width > 40.0 { "Layout" } else { "" },
+        "Customize Control Center tiles",
+        true,
+        Some(Icon::Sliders),
+    ) {
+        open_settings_link(ui.ctx(), SettingsTab::Appearance, DesktopPage::Topbar);
+        out.push(Command::Settings);
+    }
+    if hub_button(
+        &mut header_ui,
+        close,
+        p,
+        "close",
+        "×",
+        "Close Control Center",
+        true,
+        None,
+    ) {
+        out.push(Command::DismissPanel);
+    }
+    let mut body = sub_ui(ui, viewport);
+    *body.visuals_mut() = if quick_light(p) {
+        Visuals::light()
+    } else {
+        Visuals::dark()
+    };
+    body.visuals_mut().override_text_color = Some(p.text);
+    body.visuals_mut().selection.bg_fill = p.accent;
+    body.visuals_mut().selection.stroke.color = p.on_accent;
+    if !interactive {
+        body.disable();
+    }
+    body.set_opacity(fade);
+    body.spacing_mut().item_spacing = vec2(HUB_GAP, HUB_GAP);
+    let mut transport = None;
+    ScrollArea::vertical()
+        .id_salt("notch-control-center")
+        .max_height(viewport.height())
+        .auto_shrink([false, false])
+        .show(&mut body, |ui| {
+            if let Some(notice) = state.notice {
+                ui.label(RichText::new(notice).small().color(p.muted));
+            }
+            use crate::settings::HubTile;
+            // Filter the repaired saved order, then pack adjacent compact
+            // tiles into two columns. A full-width block always breaks the row.
+            // No per-frame sorting, new system requests or hidden widget trees.
+            let mut tiles = preferences
+                .hub_tile_order
+                .iter()
+                .copied()
+                .filter(|tile| preferences.hub_tile_visible(*tile))
+                .peekable();
+            let mut render = |ui: &mut Ui, item: HubTile| {
+                ui.push_id(item.label(), |ui| match item {
+                    HubTile::Media => {
+                        if let Some(media) = media {
+                            let (card, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 82.0),
+                                Sense::hover(),
+                            );
+                            if let Some(MediaStripAction::Transport(action)) = paint_media_strip(
+                                ui,
+                                card,
+                                quick_light(tile_p),
+                                media,
+                                artwork,
+                                true,
+                                Some(tile_p),
+                                song_swap.map(|swap| (swap, fade)),
+                            ) {
+                                transport = Some(action);
+                            }
+                        } else {
+                            let (r, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 82.0),
+                                Sense::hover(),
+                            );
+                            hub_card(ui, r, tile_p);
+                            let c = pos2(r.left() + 31.0, r.center().y);
+                            ui.painter().rect_filled(
+                                Rect::from_center_size(c, vec2(40.0, 40.0)),
+                                10.0,
+                                quick_icon_background(tile_p),
+                            );
+                            glyph(ui.painter(), c, Icon::Volume, tile_p.muted);
+                            let labels = Rect::from_min_max(
+                                pos2(r.left() + 60.0, r.top()),
+                                pos2(r.right() - 12.0, r.bottom()),
+                            );
+                            fitted(
+                                ui.painter(),
+                                line_rect(labels, -8.0),
+                                "Nothing playing",
+                                14.0,
+                                tile_p.text,
+                            );
+                            fitted(
+                                ui.painter(),
+                                line_rect(labels, 9.0),
+                                "No active media session",
+                                11.0,
+                                tile_p.muted,
+                            );
+                        }
+                    }
+                    HubTile::Wifi => {
+                        let (_, summary) = wifi_summary(&state);
+                        let wifi_detail = match state.radios.wifi {
+                            Some(true) => state.net.ssid.as_deref().unwrap_or(summary.as_str()),
+                            Some(false) => "Off",
+                            None => "Status unavailable",
+                        };
+                        let wifi = Tile {
+                            id: "hub-wifi",
+                            icon: Icon::Wifi,
+                            name: "Wi-Fi",
+                            subtitle: wifi_detail,
+                            active: state.radios.wifi == Some(true),
+                            enabled: true,
+                            main: Command::View(Page::Wifi),
+                            details: Some(Command::View(Page::Wifi)),
+                        };
+                        hub_control_tile(ui, tile_p, wifi, out);
+                    }
+                    HubTile::Bluetooth => {
+                        let (bt_name, bt_summary) = bluetooth_summary(state.radios);
+                        let bt_detail = match state.radios.bluetooth {
+                            Some(true) if !state.radios.connected.is_empty() => bt_name.as_str(),
+                            Some(true) => bt_summary.as_str(),
+                            Some(false) => "Off",
+                            None => "Status unavailable",
+                        };
+                        let bluetooth = Tile {
+                            id: "hub-bluetooth",
+                            icon: Icon::Bluetooth,
+                            name: "Bluetooth",
+                            subtitle: bt_detail,
+                            active: state.radios.bluetooth == Some(true),
+                            enabled: true,
+                            main: Command::View(Page::Bluetooth),
+                            details: Some(Command::View(Page::Bluetooth)),
+                        };
+                        hub_control_tile(ui, tile_p, bluetooth, out);
+                    }
+                    HubTile::Notifications => {
+                        let dnd = Tile {
+                            id: "hub-notifications",
+                            icon: Icon::Moon,
+                            name: "Do Not Disturb",
+                            subtitle: "Windows settings",
+                            active: false,
+                            enabled: true,
+                            main: Command::Uri("ms-settings:notifications"),
+                            details: None,
+                        };
+                        hub_control_tile(ui, tile_p, dnd, out);
+                    }
+                    HubTile::NightLight => {
+                        let night = Tile {
+                            id: "hub-night-light",
+                            icon: Icon::Sun,
+                            name: "Night light",
+                            subtitle: "Windows settings",
+                            active: false,
+                            enabled: true,
+                            main: Command::Uri(uri::NIGHT_LIGHT),
+                            details: None,
+                        };
+                        hub_control_tile(ui, tile_p, night, out);
+                    }
+                    HubTile::Brightness => {
+                        let brightness = if selected_display {
+                            state.brightness
+                        } else {
+                            None
+                        };
+                        if let Some(level) = hub_slider(
+                            ui,
+                            tile_p,
+                            "hub-display",
+                            "Brightness",
+                            Icon::Sun,
+                            brightness,
+                            HubSliderFooter::Display,
+                            out,
+                        ) {
+                            out.push(Command::Brightness(level));
+                        }
+                    }
+                    HubTile::Volume => {
+                        let volume = state
+                            .audio
+                            .available
+                            .then(|| (state.audio.level * 100.0).round().clamp(0.0, 100.0) as u8);
+                        let device = if state.audio.device.is_empty() {
+                            "Audio output"
+                        } else {
+                            state.audio.device.as_str()
+                        };
+                        if let Some(level) = hub_slider(
+                            ui,
+                            tile_p,
+                            "hub-sound",
+                            "Volume",
+                            if state.audio.muted {
+                                Icon::Mute
+                            } else {
+                                Icon::Volume
+                            },
+                            volume,
+                            HubSliderFooter::Audio {
+                                muted: state.audio.muted,
+                                device,
+                                available: state.audio.available,
+                            },
+                            out,
+                        ) {
+                            out.push(Command::Volume(f32::from(level) / 100.0));
+                        }
+                    }
+                    HubTile::Battery => {
+                        let status: String =
+                            match (state.power.battery_present, state.power.percent) {
+                                (Some(false), _) => "No battery detected".into(),
+                                (_, Some(n))
+                                    if state.power.charging_known && state.power.charging =>
+                                {
+                                    format!("{n}% · Charging")
+                                }
+                                (_, Some(n)) if state.power.ac_known && state.power.ac_online => {
+                                    format!("{n}% · Plugged in")
+                                }
+                                (_, Some(n)) => format!("{n}%"),
+                                _ => "Battery status unavailable".into(),
+                            };
+                        let (r, _) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+                        hub_card(ui, r, tile_p);
+                        fitted(
+                            ui.painter(),
+                            Rect::from_min_max(
+                                pos2(r.left() + 12.0, r.top() + 5.0),
+                                pos2(r.left() + 85.0, r.top() + 30.0),
+                            ),
+                            "Battery",
+                            13.0,
+                            tile_p.text,
+                        );
+                        fitted(
+                            ui.painter(),
+                            Rect::from_min_max(
+                                pos2(r.left() + 87.0, r.top() + 5.0),
+                                pos2(r.right() - 10.0, r.top() + 30.0),
+                            ),
+                            &status,
+                            12.0,
+                            tile_p.muted,
+                        );
+                        if let Some(percent) = state
+                            .power
+                            .percent
+                            .filter(|_| state.power.battery_present != Some(false))
+                        {
+                            let bar = Rect::from_min_max(
+                                pos2(r.left() + 12.0, r.bottom() - 15.0),
+                                pos2(r.right() - 12.0, r.bottom() - 8.0),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, 3.5, quick_icon_background(tile_p));
+                            if percent > 0 {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(
+                                        bar.min,
+                                        vec2(
+                                            bar.width() * f32::from(percent.min(100)) / 100.0,
+                                            bar.height(),
+                                        ),
+                                    ),
+                                    3.5,
+                                    tile_p.accent,
+                                );
+                            }
+                        }
+                    }
+                    HubTile::Actions => {
+                        let (r, _) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                        let screenshot = if preferences.widget_timer {
+                            Rect::from_min_max(r.min, pos2(r.center().x - 4.0, r.bottom()))
+                        } else {
+                            r
+                        };
+                        if hub_button(
+                            ui,
+                            screenshot,
+                            tile_p,
+                            "screenshot",
+                            "Screenshot",
+                            "Open Windows screen snipping",
+                            true,
+                            Some(Icon::Window),
+                        ) {
+                            out.push(Command::Shortcut(&[0x5b, 0x10, 0x53]));
+                        }
+                        if preferences.widget_timer {
+                            let timer =
+                                Rect::from_min_max(pos2(r.center().x + 4.0, r.top()), r.max);
+                            if hub_button(
+                                ui,
+                                timer,
+                                tile_p,
+                                "timer",
+                                "Focus Timer",
+                                "Open Focus Timer",
+                                true,
+                                Some(Icon::Moon),
+                            ) {
+                                ui.ctx()
+                                    .data_mut(|d| d.insert_temp(Id::new("focus-timer-open"), true));
+                                out.push(Command::DismissPanel);
+                            }
+                        }
+                    }
+                });
+            };
+            if tiles.peek().is_none() {
+                ui.label(
+                    RichText::new("No controls visible. Open layout settings to add tiles.")
+                        .color(p.muted),
+                );
+            }
+            while let Some(tile) = tiles.next() {
+                if ui.available_width() >= 300.0
+                    && tile.compact()
+                    && tiles.peek().is_some_and(|next| next.compact())
+                {
+                    if let Some(next) = tiles.next() {
+                        ui.columns(2, |cols| {
+                            render(&mut cols[0], tile);
+                            render(&mut cols[1], next);
+                        });
+                    }
+                } else {
+                    render(ui, tile);
+                }
+            }
+        });
+    transport
 }
 
 fn quick_content(ui: &mut Ui, l: &QuickLayout, state: &State<'_>, out: &mut Vec<Command>) {
@@ -2132,14 +3227,10 @@ fn quick_tiles(
     } else {
         bt_name
     };
-    let wifi_main = state
-        .radios
-        .wifi
-        .map_or(Command::View(Page::Wifi), |on| Command::Wifi(!on));
-    let bt_main = state
-        .radios
-        .bluetooth
-        .map_or(Command::View(Page::Bluetooth), |on| Command::Bluetooth(!on));
+    // Opening the tile is navigation even when a radio is off or unknown.
+    // The explicit radio toggle lives in the corresponding details page.
+    let wifi_main = Command::View(Page::Wifi);
+    let bt_main = Command::View(Page::Bluetooth);
 
     let wifi_rect = l.tile_rect(0, 0);
     let bt_rect = l.tile_rect(1, 0);
@@ -3069,7 +4160,7 @@ fn set_conflict_source(found: Vec<&'static str>, coverage: Option<(bool, bool)>)
     if previous == current || current.is_empty() {
         None
     } else {
-        Some(format!("Possible taskbar conflict: {}. Consider Floating mode or disabling overlapping features.", current.join(", ")))
+        Some(format!("Possible desktop integration conflict: {}. Consider Floating mode or disabling overlapping effects. Native animation replacement is paused.", current.join(", ")))
     }
 }
 
@@ -3122,7 +4213,7 @@ fn conflict_warning() -> Option<String> {
         .combined();
     (!found.is_empty()).then(|| {
         format!(
-            "Possible taskbar conflict: {}. Use Floating mode or disable overlapping features.",
+            "Possible desktop integration conflict: {}. Use Floating mode or disable overlapping effects.",
             found.join(", ")
         )
     })
@@ -3251,7 +4342,7 @@ fn diagnostics_card(ui: &mut Ui, p: Palette) {
         d.get_temp::<Compatibility>(Id::new("desktopui-compatibility"))
             .unwrap_or_default()
     });
-    settings_card(ui, p, "Compatibility", |ui| {
+    settings_card(ui, p, "DesktopUI Health Check", |ui| {
         for (name, status) in compatibility_rows(info) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(name).strong().color(p.text));
@@ -3324,7 +4415,18 @@ fn diagnostics_card(ui: &mut Ui, p: Palette) {
         if let Some(warning) = conflict_warning() {
             ui.label(RichText::new(warning).color(p.danger));
         }
-        ui.collapsing("View diagnostic report", |ui| {
+        let redact_id = Id::new("diagnostics-redact-session");
+        let mut redact = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(redact_id).unwrap_or(true));
+        ui.checkbox(&mut redact, "Exclude recent session diagnostics");
+        ui.ctx().data_mut(|d| d.insert_temp(redact_id, redact));
+        if redact {
+            if let Some(index) = report.find("\nRecent session diagnostics:") {
+                report.truncate(index);
+            }
+        }
+        ui.collapsing("Preview report before sharing", |ui| {
             ui.add(Label::new(RichText::new(&report).monospace().small()).wrap());
         });
         ui.horizontal_wrapped(|ui| {
@@ -3366,55 +4468,132 @@ pub(crate) fn welcome_window(
     ctx: &Context,
     settings: &Settings,
     light: bool,
-    show_next: &mut bool,
-) -> (bool, bool) {
-    let p = Palette::for_settings(light, !settings.classic_settings_ui);
-    let mut done = false;
-    let mut open_settings = false;
-    CentralPanel::default().frame(Frame::none().fill(p.panel).inner_margin(22.0)).show(ctx, |ui| {
-        p.apply_settings(ui, light);
+) -> (bool, Option<Settings>) {
+    let step_id = Id::new("setup-step");
+    let draft_id = Id::new("setup-draft");
+    let mut step = ctx
+        .data(|d| d.get_temp::<usize>(step_id))
+        .unwrap_or(0)
+        .min(4);
+    let mut draft = ctx
+        .data(|d| d.get_temp::<Settings>(draft_id))
+        .unwrap_or_else(|| settings.clone());
+    let preview_light = match draft.theme {
+        Theme::Light => true,
+        Theme::Dark => false,
+        Theme::System => light,
+    };
+    let p = Palette::for_settings(preview_light, !settings.classic_settings_ui);
+    ctx.set_visuals(p.settings_visuals(preview_light));
+    let mut close = false;
+    let mut apply = None;
+    TopBottomPanel::bottom("setup-footer")
+        .frame(Frame::none().fill(p.tile).inner_margin(16.0))
+        .show(ctx, |ui| {
+            p.apply_settings(ui, preview_light);
+            ui.horizontal(|ui| {
+                if ui.button("Skip setup").clicked() {
+                    close = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if step == 4 {
+                        "Finish setup"
+                    } else {
+                        "Continue"
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new(label).strong().color(p.on_accent))
+                                .fill(p.accent)
+                                .min_size(vec2(126.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        if step == 4 {
+                            let mut next = settings.clone();
+                            next.theme = draft.theme;
+                            next.mode = draft.mode;
+                            next.dock_edge = draft.dock_edge;
+                            if next.dock_edge != settings.dock_edge {
+                                (next.dock_x, next.dock_y) = next.dock_edge.anchor(0.5);
+                            }
+                            next.performance_profile = draft.performance_profile;
+                            next.low_resource_mode = draft.low_resource_mode;
+                            next.show_welcome = false;
+                            apply = Some(next);
+                        } else {
+                            step += 1;
+                        }
+                    }
+                    if step > 0 && ui.button("Back").clicked() {
+                        step -= 1;
+                    }
+                });
+            });
+        });
+    CentralPanel::default().frame(Frame::none().fill(p.panel).inner_margin(24.0)).show(ctx, |ui| {
+        p.apply_settings(ui, preview_light);
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::hover());
-                settings_app_icon(ui.painter(), r.shrink(5.0), light, settings.icon_shape);
-                ui.label(RichText::new("Welcome to DesktopUI").size(28.0).strong().color(p.text));
-                ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(p.muted));
-            });
-            ui.add_space(8.0);
-            let id = Id::new("welcome-step");
-            let mut step = ui.ctx().data_mut(|d| d.get_temp::<usize>(id).unwrap_or(0));
-            ui.label(format!("Step {} of 3", step + 1));
-            if step == 0 {
-            settings_card(ui, p, "Make your desktop yours", |ui| {
-                ui.label(RichText::new("Floating mode").strong().color(p.text));
-                msg(ui, p, "Keep the Windows taskbar alongside your dock.");
-                ui.label(RichText::new("Replacement mode").strong().color(p.text));
-                msg(ui, p, "Choose this in Settings when you're ready to replace the Windows taskbar.");
-                msg(ui, p, "Customize your dock, reveal it on hover, and explore Control Center.");
-            });
-            } else if step == 1 {
-                settings_card(ui, p, "Privacy and system integration", |ui| {
-                    msg(ui, p, "Start with the Windows taskbar intact. Advanced integrations and global shortcuts are optional. DesktopUI asks before changing Windows settings.");
-                    msg(ui, p, "Privacy & Safety contains permission controls, system recovery, and local diagnostics.");
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(54.0, 54.0), Sense::hover());
+                settings_app_icon(ui.painter(), r, preview_light, settings.icon_shape);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Welcome to DesktopUI").size(25.0).strong().color(p.text));
+                    ui.label(RichText::new(format!("GET STARTED  /  {} OF 5", step + 1)).small().color(p.muted));
                 });
-            } else {
-                settings_card(ui, p, "You're ready", |ui| {
-                    msg(ui, p, "Customize your dock and choose whether to enable additional features.");
-                    settings_switch(ui, p, show_next, "Show welcome screen when I open DesktopUI");
-                });
+            });
+            ui.add_space(12.0);
+            ui.add(ProgressBar::new((step + 1) as f32 / 5.0).fill(p.accent));
+            ui.add_space(18.0);
+            match step {
+                0 => settings_card(ui, p, "Choose your appearance", |ui| {
+                    msg(ui, p, "Choose a theme. This window previews your selection immediately.");
+                    for (theme, label) in [(Theme::System, "Follow Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")] {
+                        if ui.add_sized([ui.available_width(), 38.0], Button::new(label).selected(draft.theme == theme)).clicked() { draft.theme = theme; }
+                    }
+                }),
+                1 => settings_card(ui, p, "Position your dock", |ui| {
+                    msg(ui, p, "Choose the screen edge where your dock will appear.");
+                    for edge in DockEdge::ALL {
+                        if settings.allowed_dock_edge(edge) != edge { continue; }
+                        if ui.add_sized([ui.available_width(), 34.0], Button::new(edge.label()).selected(draft.dock_edge == edge)).clicked() { draft.dock_edge = edge; }
+                    }
+                    if settings.top_bar_enabled { msg(ui, p, "The top edge is reserved for TopBar."); }
+                }),
+                2 => settings_card(ui, p, "Windows taskbar integration", |ui| {
+                    for (mode, label, detail) in [(Mode::Floating, "Keep Windows taskbar (recommended)", "Use DesktopUI alongside the original Windows taskbar."), (Mode::Replacement, "Replace Windows taskbar", "Hide the Windows taskbar while DesktopUI runs. Requires confirmation.")] {
+                        if ui.add_sized([ui.available_width(), 38.0], Button::new(label).selected(draft.mode == mode)).clicked() { draft.mode = mode; }
+                        msg(ui, p, detail);
+                        ui.add_space(8.0);
+                    }
+                    msg(ui, p, "You can restore the Windows taskbar from Settings at any time.");
+                }),
+                3 => settings_card(ui, p, "Choose a performance profile", |ui| {
+                    msg(ui, p, "Select the balance of visual quality and resource usage that suits your computer.");
+                    for profile in crate::performance::Profile::ALL {
+                        if ui.add_sized([ui.available_width(), 34.0], Button::new(profile.label()).selected(draft.performance_profile == profile)).clicked() {
+                            draft.performance_profile = profile;
+                            draft.low_resource_mode = profile.constrained();
+                        }
+                    }
+                }),
+                _ => settings_card(ui, p, "You're ready to go", |ui| {
+                    msg(ui, p, "Review your choices. Nothing changes until you finish setup.");
+                    ui.label(format!("Appearance: {:?}", draft.theme));
+                    ui.label(format!("Dock position: {}", draft.dock_edge.label()));
+                    ui.label(format!("Taskbar: {:?}", draft.mode));
+                    ui.label(format!("Performance: {}", draft.performance_profile.label()));
+                    ui.separator();
+                    msg(ui, p, "You can change these preferences later or reopen setup from General > Startup & Session.");
+                }),
             }
-            ui.horizontal_wrapped(|ui| {
-                if step > 0 && ui.button("Back").clicked() { step -= 1; }
-                if step < 2 {
-                    if ui.button("Next").clicked() { step += 1; }
-                } else if ui.button("Finish").clicked() { done = true; }
-                if ui.button("Open Settings").clicked() { open_settings = true; }
-                if ui.button("Skip setup").clicked() { done = true; }
-            });
-            ui.ctx().data_mut(|d| d.insert_temp(id, step));
         });
     });
-    (done, open_settings)
+    ctx.data_mut(|d| {
+        d.insert_temp(step_id, step);
+        d.insert_temp(draft_id, draft);
+    });
+    (close, apply)
 }
 
 pub(crate) fn open_whats_new_page(ctx: &Context) {
@@ -3424,7 +4603,7 @@ pub(crate) fn open_whats_new_page(ctx: &Context) {
 pub(crate) fn whats_new_window(ctx: &Context, settings: &Settings, light: bool) -> bool {
     let p = Palette::for_settings(light, !settings.classic_settings_ui);
     ctx.set_visuals(p.settings_visuals(light));
-    let mut done = false;
+    let mut done = ctx.input(|i| i.key_pressed(Key::Escape));
     TopBottomPanel::bottom("whats-new-actions")
         .frame(Frame::none().fill(p.tile).inner_margin(14.0))
         .show(ctx, |ui| {
@@ -3433,15 +4612,14 @@ pub(crate) fn whats_new_window(ctx: &Context, settings: &Settings, light: bool) 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            Button::new(
-                                RichText::new("Continue to DesktopUI")
-                                    .strong()
-                                    .color(p.on_accent),
-                            )
-                            .fill(p.accent),
+                            Button::new(RichText::new("Done").strong().color(p.on_accent))
+                                .fill(p.accent),
                         )
                         .clicked()
                     {
+                        done = true;
+                    }
+                    if ui.button("Dismiss").clicked() {
                         done = true;
                     }
                 });
@@ -3468,8 +4646,11 @@ pub(crate) fn whats_new_window(ctx: &Context, settings: &Settings, light: bool) 
                                 .color(p.muted),
                         );
                     });
-                    ui.add_space(10.0);
-                    changelog_ui::installed_highlights(ui, p);
+                    ui.add_space(16.0);
+                    settings_card(ui, p, "Release highlights", |ui| {
+                        ui.label(RichText::new("Explore the changes included in your installed version. You can revisit these notes in Software Updates at any time.").color(p.muted));
+                        changelog_ui::installed_highlights(ui, p);
+                    });
                 });
         });
     done
@@ -3551,7 +4732,7 @@ fn about_tab(ui: &mut Ui, p: Palette, settings: &Settings, out: &mut Vec<Command
 
         InfoPage::Fifth => settings_card(ui, p, "Privacy & Safety", |ui| {
             if ui.button("Open Privacy & Safety").clicked() {
-                open_settings_link(ui.ctx(), SettingsTab::Privacy, ());
+                open_settings_link(ui.ctx(), SettingsTab::Privacy, catalog::SafetyPage::Privacy);
             }
             msg(
                 ui,
@@ -4073,15 +5254,24 @@ fn settings_search_route(tab: SettingsTab, query: &str) -> bool {
     catalog::matches(tab, query)
 }
 
-fn route_settings_search(ctx: &Context, tab: SettingsTab, query: &str) {
+pub(crate) fn route_settings_search(ctx: &Context, tab: SettingsTab, query: &str) {
     ctx.data_mut(|d| {
         let query_lower = query.to_ascii_lowercase();
         d.insert_temp(
             Id::new("dock-icons-topbar"),
             tab == SettingsTab::Appearance
-                && ["topbar", "top bar", "menu bar", "battery percentage"]
-                    .iter()
-                    .any(|q| query_lower.contains(*q)),
+                && [
+                    "topbar",
+                    "top bar",
+                    "menu bar",
+                    "battery percentage",
+                    "notch",
+                    "activity hub",
+                    "control center colors",
+                    "notch color",
+                ]
+                .iter()
+                .any(|q| query_lower.contains(*q)),
         );
 
         d.insert_temp(
@@ -4106,6 +5296,14 @@ fn route_settings_search(ctx: &Context, tab: SettingsTab, query: &str) {
                 catalog::destination(tab, catalog::UPDATES, query)
             } else {
                 InfoPage::Home
+            },
+        );
+        d.insert_temp(
+            Id::new(SettingsTab::Privacy.id()),
+            if tab == SettingsTab::Privacy {
+                catalog::destination(tab, catalog::SAFETY, query)
+            } else {
+                catalog::SafetyPage::Home
             },
         );
         d.insert_temp(
@@ -4597,6 +5795,10 @@ pub fn preferences(
                     d.insert_temp(Id::new(SettingsTab::Appearance.id()), DesktopPage::Home);
                     d.insert_temp(Id::new(SettingsTab::Updates.id()), InfoPage::Home);
                     d.insert_temp(Id::new(SettingsTab::About.id()), InfoPage::Home);
+                    d.insert_temp(
+                        Id::new(SettingsTab::Privacy.id()),
+                        catalog::SafetyPage::Home,
+                    );
                 });
             }
         }
@@ -4816,28 +6018,82 @@ fn row_rects(ui: &mut Ui, height: f32, action_w: f32) -> Option<RowRects> {
     })
 }
 
+fn radio_card(ui: &mut Ui, p: Palette, contents: impl FnOnce(&mut Ui)) {
+    Frame::none()
+        .fill(p.tile)
+        .rounding(13.0_f32)
+        .inner_margin(12.0_f32)
+        .show(ui, |ui| {
+            contents(ui);
+        });
+}
+
+fn radio_notice(ui: &mut Ui, p: Palette, message: &str) {
+    radio_card(ui, p, |ui| {
+        ui.set_min_width(ui.available_width().max(1.0));
+        ui.add(Label::new(RichText::new(message).size(12.0).color(p.muted)).wrap());
+    });
+}
+
 fn scan_status(ui: &mut Ui, p: Palette, busy: bool, message: Option<&str>, default: &str) {
     if !busy && message.is_none() {
         return;
     }
-    ui.horizontal_top(|ui| {
-        if busy {
-            ui.spinner();
-        }
-        ui.add(
-            Label::new(
-                RichText::new(message.unwrap_or(default))
-                    .size(12.0)
-                    .color(p.muted),
-            )
-            .wrap(),
-        );
+    radio_card(ui, p, |ui| {
+        ui.set_min_width(ui.available_width().max(1.0));
+        ui.horizontal_top(|ui| {
+            if busy {
+                ui.spinner();
+            }
+            ui.add(
+                Label::new(
+                    RichText::new(message.unwrap_or(default))
+                        .size(12.0)
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        });
     });
 }
 
-/// Header strip shared by the Wi-Fi and Bluetooth pages: radio toggle + scan.
+/// Both the dock and notch pages use the Control Center's visual language.
+/// The notch additionally retains user-selected material and opacity.
+fn radio_panel(ui: &mut Ui, rect: Rect, light: bool, hub: Option<&Settings>) -> (Ui, Palette) {
+    let p = if let Some(settings) = hub {
+        let background = settings.hub_background_rgb();
+        let p = hub_palette(
+            settings,
+            background,
+            crate::settings::opaque_rgb(settings.hub_tile),
+        );
+        let alpha = crate::settings::notch_opacity_alpha(settings.hub_opacity);
+        ui.painter().rect_filled(
+            rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(background[0], background[1], background[2], alpha),
+        );
+        p
+    } else {
+        let p = quick_palette(light);
+        paint_quick_shell(ui.painter(), rect, p);
+        p
+    };
+    let mut child = sub_ui(ui, rect.shrink(PANEL_PAD));
+    *child.visuals_mut() = if quick_light(p) {
+        Visuals::light()
+    } else {
+        Visuals::dark()
+    };
+    p.apply(&mut child);
+    child.spacing_mut().item_spacing = vec2(8.0, 8.0);
+    child.spacing_mut().button_padding = vec2(10.0, 6.0);
+    (child, p)
+}
+
 struct RadioHeader<'a> {
     label: &'a str,
+    icon: Icon,
     state: Option<bool>,
     busy: bool,
     scan_label: &'a str,
@@ -4846,28 +6102,182 @@ struct RadioHeader<'a> {
 }
 
 fn network_header(ui: &mut Ui, p: Palette, h: RadioHeader<'_>, out: &mut Vec<Command>) {
-    ui.horizontal_wrapped(|ui| {
-        let mut on = h.state.unwrap_or(false);
-        let toggled = ui
-            .add_enabled(
-                h.state.is_some() && !h.busy,
-                Checkbox::new(&mut on, h.label),
-            )
-            .changed();
-        if toggled {
-            out.push((h.toggle)(on));
-        }
-        if ui
-            .add_enabled(!h.busy && h.state != Some(false), Button::new(h.scan_label))
-            .clicked()
-        {
-            out.push(h.scan);
-        }
-        if h.state.is_none() {
-            msg(ui, p, "Radio unavailable");
-        }
-    });
-    ui.separator();
+    let (nav, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    let back = Rect::from_min_size(nav.min, vec2(35.0, 35.0));
+    let wide = nav.width() >= 255.0;
+    let scan_width = if wide { 122.0 } else { 36.0 };
+    let scan = Rect::from_min_size(
+        pos2(nav.right() - scan_width, nav.top()),
+        vec2(scan_width, 35.0),
+    );
+    if hub_button(
+        ui,
+        back,
+        p,
+        "radio-back",
+        "‹",
+        "Back to Control Center",
+        true,
+        None,
+    ) {
+        out.push(Command::Quick);
+    }
+    if hub_button(
+        ui,
+        scan,
+        p,
+        "radio-scan",
+        if wide { h.scan_label } else { "" },
+        h.scan_label,
+        !h.busy && h.state != Some(false),
+        Some(Icon::Refresh),
+    ) {
+        out.push(h.scan);
+    }
+    let title = Rect::from_min_max(
+        pos2(back.right() + 10.0, nav.top()),
+        pos2(scan.left() - 5.0, nav.bottom()),
+    );
+    if title.is_positive() {
+        fitted(ui.painter(), title, h.label, 20.0, p.text);
+    }
+
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+    hub_card(ui, r, p);
+    let on = h.state == Some(true);
+    let enabled = h.state.is_some() && !h.busy && ui.is_enabled();
+    let c = pos2(r.left() + 24.0, r.center().y);
+    ui.painter().rect_filled(
+        Rect::from_center_size(c, vec2(32.0, 32.0)),
+        11.0,
+        if on {
+            p.accent
+        } else {
+            quick_icon_background(p)
+        },
+    );
+    glyph(
+        ui.painter(),
+        c,
+        h.icon,
+        if on { p.on_accent } else { p.text },
+    );
+    let hit = Rect::from_center_size(pos2(r.right() - 32.0, r.center().y), vec2(56.0, 48.0));
+    let track = Rect::from_center_size(hit.center(), vec2(40.0, 23.0));
+    let response = ui.interact(
+        hit,
+        ui.make_persistent_id("radio-toggle"),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, h.label));
+    let label = Rect::from_min_max(
+        pos2(r.left() + 48.0, r.top()),
+        pos2(hit.left() - 3.0, r.bottom()),
+    );
+    if label.is_positive() {
+        fitted(ui.painter(), line_rect(label, -8.0), h.label, 14.0, p.text);
+        let status = match h.state {
+            Some(true) => "On",
+            Some(false) => "Off",
+            None => "Status unavailable",
+        };
+        fitted(ui.painter(), line_rect(label, 8.0), status, 11.0, p.muted);
+    }
+    ui.painter().rect_filled(
+        track,
+        12.0,
+        if on {
+            p.accent
+        } else {
+            quick_icon_background(p)
+        },
+    );
+    ui.painter().circle_filled(
+        pos2(
+            if on {
+                track.right() - 11.5
+            } else {
+                track.left() + 11.5
+            },
+            track.center().y,
+        ),
+        8.5,
+        if enabled { Color32::WHITE } else { p.muted },
+    );
+    if response.has_focus() && enabled {
+        focus_ring(ui.painter(), hit, 12.0, p);
+    }
+    if enabled && settings_activated(ui, &response) {
+        out.push((h.toggle)(!on));
+    }
+    response
+        .on_hover_cursor(if enabled {
+            CursorIcon::PointingHand
+        } else {
+            CursorIcon::Default
+        })
+        .on_hover_text(if enabled {
+            if on {
+                "Turn off"
+            } else {
+                "Turn on"
+            }
+        } else {
+            "Radio busy or unavailable"
+        });
+}
+
+fn radio_list_row(
+    ui: &mut Ui,
+    p: Palette,
+    icon: Icon,
+    name: &str,
+    detail: &str,
+    active: bool,
+    button_width: f32,
+) -> Option<RowRects> {
+    let RowRects { row, action, .. } = row_rects(ui, 56.0, button_width)?;
+    hub_card(ui, row, p);
+    let c = pos2(row.left() + 23.0, row.center().y);
+    ui.painter().rect_filled(
+        Rect::from_center_size(c, vec2(31.0, 31.0)),
+        10.0,
+        if active {
+            p.accent
+        } else {
+            quick_icon_background(p)
+        },
+    );
+    glyph(
+        ui.painter(),
+        c,
+        icon,
+        if active { p.on_accent } else { p.text },
+    );
+    let label = Rect::from_min_max(
+        pos2(row.left() + 45.0, row.top()),
+        pos2((action.left() - 6.0).max(row.left() + 45.0), row.bottom()),
+    );
+    if label.is_positive() {
+        fitted(ui.painter(), line_rect(label, -8.0), name, 13.5, p.text);
+        fitted(ui.painter(), line_rect(label, 9.0), detail, 11.0, p.muted);
+        ui.interact(
+            label,
+            ui.make_persistent_id("radio-item-label"),
+            Sense::hover(),
+        )
+        .on_hover_text(format!("{name}\n{detail}"));
+    }
+    Some(RowRects { row, label, action })
+}
+
+fn radio_footer_link(ui: &mut Ui, p: Palette, id: &str, label: &str) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    hub_button(ui, r, p, id, label, label, true, Some(Icon::Gear))
 }
 
 // ---------------------------------------------------------------------------
@@ -4879,19 +6289,20 @@ pub fn wifi_panel(
     ui: &mut Ui,
     rect: Rect,
     light: bool,
+    hub: Option<&Settings>,
     radios: &RadioSnapshot,
     list: &WifiList,
     input: &mut PanelInput,
     out: &mut Vec<Command>,
 ) {
-    let (mut ui, p) = panel(ui, rect, light);
+    let (mut ui, p) = radio_panel(ui, rect, light, hub);
     let bounds = rect.shrink(PANEL_PAD);
-    header(&mut ui, p, "Wi-Fi", out);
     network_header(
         &mut ui,
         p,
         RadioHeader {
             label: "Wi-Fi",
+            icon: Icon::Wifi,
             state: radios.wifi,
             busy: list.busy,
             scan_label: "Refresh",
@@ -4907,8 +6318,8 @@ pub fn wifi_panel(
     let mut footer = scroll_body(
         &mut ui,
         bounds,
-        if privacy { 60.0 } else { 33.0 },
-        "wifi-scroll-v4",
+        if privacy { 72.0 } else { 36.0 },
+        "wifi-scroll-v5",
         |ui| {
             scan_status(
                 ui,
@@ -4917,26 +6328,45 @@ pub fn wifi_panel(
                 list.message.as_deref(),
                 "Looking for networks…",
             );
+            if radios.wifi == Some(false) {
+                // If the radio was switched off externally, do not retain a
+                // hidden connection form or its in-memory password.
+                if input.wifi_choice.is_some() || !input.password.is_empty() {
+                    input.clear_sensitive();
+                }
+                radio_notice(ui, p, "Wi-Fi is off. Turn it on to discover networks.");
+                return;
+            }
             if let Some(n) = input.wifi_choice.clone() {
                 wifi_choice_card(ui, p, &n, list.busy, input, out);
             }
-            if radios.wifi == Some(false) {
-                msg(ui, p, "Wi-Fi is off. Turn it on to discover networks.");
-                return;
-            }
             if list.networks.is_empty() && !list.busy {
-                msg(ui, p, "No networks found. Refresh to scan again.");
+                radio_notice(ui, p, "No networks found. Refresh to scan again.");
             }
-            for n in &list.networks {
-                wifi_row(ui, p, n, list.busy, input, out);
+            for connected in [true, false] {
+                let group = list.networks.iter().filter(|n| n.connected == connected);
+                if group.clone().next().is_none() {
+                    continue;
+                }
+                section(
+                    ui,
+                    p,
+                    if connected {
+                        "Connected"
+                    } else {
+                        "Available networks"
+                    },
+                );
+                for n in group {
+                    wifi_row(ui, p, n, list.busy, input, out);
+                }
             }
         },
     );
-    footer.separator();
-    if footer.small_button("More network settings").clicked() {
+    if radio_footer_link(&mut footer, p, "wifi-settings", "Windows network settings") {
         out.push(Command::Uri(uri::WIFI));
     }
-    if privacy && footer.small_button("Location privacy settings").clicked() {
+    if privacy && radio_footer_link(&mut footer, p, "wifi-privacy", "Location privacy settings") {
         out.push(Command::Uri(uri::LOCATION_PRIVACY));
     }
 }
@@ -4954,65 +6384,66 @@ fn wifi_choice_card(
         ui.scroll_to_cursor(Some(Align::TOP));
         input.scroll_to_wifi_choice = false;
     }
-    section(ui, p, &n.name);
-    msg(ui, p, n.security.label());
-    let needs_password = n.security != WifiSecurity::Open && n.profile.is_none();
-    if needs_password {
-        ui.label("Network security key");
-        ui.add(
-            TextEdit::singleline(&mut *input.password)
-                .password(true)
-                .hint_text("Enter password")
-                .desired_width(ui.available_width()),
-        );
-    }
-    if n.profile.is_none() {
-        ui.checkbox(&mut input.auto_connect, "Connect automatically");
-    }
-    ui.horizontal_wrapped(|ui| {
-        let enabled = !busy && (!needs_password || !input.password.is_empty());
-        let connect = Button::new(RichText::new("Connect").color(p.on_accent)).fill(p.accent);
-        if ui.add_enabled(enabled, connect).clicked() {
-            let password = needs_password
-                .then(|| WifiPassword(Zeroizing::new(std::mem::take(&mut *input.password))));
-            out.push(Command::WifiConnect {
-                network: n.clone(),
-                password,
-                auto: input.auto_connect,
-            });
-            input.clear_sensitive();
+    radio_card(ui, p, |ui| {
+        section(ui, p, &n.name);
+        msg(ui, p, n.security.label());
+        let needs_password = n.security != WifiSecurity::Open && n.profile.is_none();
+        if needs_password {
+            ui.label("Network security key");
+            ui.add(
+                TextEdit::singleline(&mut *input.password)
+                    .password(true)
+                    .hint_text("Enter password")
+                    .desired_width(ui.available_width()),
+            );
         }
-        if ui.button("Cancel").clicked() {
-            input.clear_sensitive();
+        if n.profile.is_none() {
+            ui.checkbox(&mut input.auto_connect, "Connect automatically");
+        }
+        ui.horizontal_wrapped(|ui| {
+            let enabled = !busy && (!needs_password || !input.password.is_empty());
+            let connect = Button::new(RichText::new("Connect").color(p.on_accent)).fill(p.accent);
+            if ui.add_enabled(enabled, connect).clicked() {
+                let password = needs_password
+                    .then(|| WifiPassword(Zeroizing::new(std::mem::take(&mut *input.password))));
+                out.push(Command::WifiConnect {
+                    network: n.clone(),
+                    password,
+                    auto: input.auto_connect,
+                });
+                input.clear_sensitive();
+            }
+            if ui.button("Cancel").clicked() {
+                input.clear_sensitive();
+            }
+        });
+        if let Some(profile) = n.profile.clone() {
+            if input.confirm_forget {
+                msg(
+                    ui,
+                    p,
+                    "Remove the saved password and connection preferences?",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!busy, Button::new("Forget network"))
+                        .clicked()
+                    {
+                        out.push(Command::WifiForget {
+                            interface: n.interface,
+                            profile,
+                        });
+                        input.clear_sensitive();
+                    }
+                    if ui.button("Keep").clicked() {
+                        input.confirm_forget = false;
+                    }
+                });
+            } else if ui.small_button("Forget saved network…").clicked() {
+                input.confirm_forget = true;
+            }
         }
     });
-    if let Some(profile) = n.profile.clone() {
-        if input.confirm_forget {
-            msg(
-                ui,
-                p,
-                "Remove the saved password and connection preferences?",
-            );
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(!busy, Button::new("Forget network"))
-                    .clicked()
-                {
-                    out.push(Command::WifiForget {
-                        interface: n.interface,
-                        profile,
-                    });
-                    input.clear_sensitive();
-                }
-                if ui.button("Keep").clicked() {
-                    input.confirm_forget = false;
-                }
-            });
-        } else if ui.small_button("Forget saved network…").clicked() {
-            input.confirm_forget = true;
-        }
-    }
-    ui.separator();
 }
 
 fn wifi_row(
@@ -5024,52 +6455,48 @@ fn wifi_row(
     out: &mut Vec<Command>,
 ) {
     ui.push_id((n.interface, &n.ssid, n.security.label()), |ui| {
-        let Some(RowRects {
-            row: r,
-            label,
-            action,
-        }) = row_rects(ui, 49.0, 96.0)
-        else {
-            return;
-        };
-        let mut row = sub_ui(ui, r);
-        if n.connected {
-            row.painter().rect_filled(r, 6.0, p.tile);
-        }
-        glyph(
-            row.painter(),
-            pos2(r.left() + 17.0, r.center().y),
-            Icon::Wifi,
-            if n.connected { p.accent } else { p.text },
-        );
         let detail = if n.connected {
             format!("Connected · {}%", n.signal)
         } else {
             let saved = if n.profile.is_some() { " · Saved" } else { "" };
             format!("{} · {}%{saved}", n.security.label(), n.signal)
         };
-        fitted(row.painter(), line_rect(label, -8.0), &n.name, 14.0, p.text);
-        fitted(row.painter(), line_rect(label, 9.0), &detail, 11.0, p.muted);
-        row.interact(
-            label,
-            Id::new(("network-name", n.interface, &n.ssid)),
-            Sense::hover(),
-        )
-        .on_hover_text(format!("{}\n{detail}", n.name));
-
+        let Some(RowRects { action, .. }) =
+            radio_list_row(ui, p, Icon::Wifi, &n.name, &detail, n.connected, 96.0)
+        else {
+            return;
+        };
         if n.connected {
-            if row.put(action, Button::new("Disconnect")).clicked() && !busy {
+            if hub_button(
+                ui,
+                action,
+                p,
+                "wifi-disconnect",
+                "Disconnect",
+                &format!("Disconnect {}", n.name),
+                !busy,
+                None,
+            ) {
                 out.push(Command::WifiDisconnect(n.interface));
             }
         } else if n.connectable && (n.profile.is_some() || n.security.can_create_profile()) {
-            if row.put(action, Button::new("Connect")).clicked() && !busy {
+            if hub_button(
+                ui,
+                action,
+                p,
+                "wifi-connect",
+                "Connect",
+                &format!("Connect to {}", n.name),
+                !busy,
+                None,
+            ) {
                 input.clear_sensitive();
                 input.wifi_choice = Some(n.clone());
                 input.auto_connect = true;
                 input.scroll_to_wifi_choice = true;
             }
         } else {
-            fitted(row.painter(), action, "Setup required", 10.5, p.muted);
+            fitted(ui.painter(), action, "Setup required", 10.5, p.muted);
         }
     });
 }
@@ -5083,19 +6510,20 @@ pub fn bluetooth_panel(
     ui: &mut Ui,
     rect: Rect,
     light: bool,
+    hub: Option<&Settings>,
     radios: &RadioSnapshot,
     list: &BluetoothList,
     input: &mut PanelInput,
     out: &mut Vec<Command>,
 ) {
-    let (mut ui, p) = panel(ui, rect, light);
+    let (mut ui, p) = radio_panel(ui, rect, light, hub);
     let bounds = rect.shrink(PANEL_PAD);
-    header(&mut ui, p, "Bluetooth", out);
     network_header(
         &mut ui,
         p,
         RadioHeader {
             label: "Bluetooth",
+            icon: Icon::Bluetooth,
             state: radios.bluetooth,
             busy: list.busy,
             scan_label: "Find devices",
@@ -5104,7 +6532,7 @@ pub fn bluetooth_panel(
         },
         out,
     );
-    let mut footer = scroll_body(&mut ui, bounds, 47.0, "bluetooth-scroll-v4", |ui| {
+    let mut footer = scroll_body(&mut ui, bounds, 60.0, "bluetooth-scroll-v5", |ui| {
         scan_status(
             ui,
             p,
@@ -5112,35 +6540,39 @@ pub fn bluetooth_panel(
             list.message.as_deref(),
             "Looking for nearby devices…",
         );
+        if radios.bluetooth == Some(false) {
+            input.confirm_remove = None;
+            input.scroll_to_bluetooth_choice = false;
+            radio_notice(ui, p, "Bluetooth is off. Turn it on to discover devices.");
+            return;
+        }
         if let Some(id) = input.confirm_remove.clone() {
             bluetooth_remove_card(ui, p, list, id, input, out);
         }
-        if radios.bluetooth == Some(false) {
-            msg(ui, p, "Bluetooth is off.");
-            return;
-        }
-        for paired in [true, false] {
-            section(
-                ui,
-                p,
-                if paired {
-                    "Your devices"
-                } else {
-                    "Nearby devices"
-                },
-            );
+        for (group, title) in [
+            (0, "Connected devices"),
+            (1, "Paired devices"),
+            (2, "Nearby devices"),
+        ] {
+            let entries = list.devices.iter().filter(|d| match group {
+                0 => d.connected,
+                1 => d.paired && !d.connected,
+                _ => !d.paired && !d.connected,
+            });
+            if group != 2 && entries.clone().next().is_none() {
+                continue;
+            }
+            section(ui, p, title);
             let mut found = false;
-            for d in list.devices.iter().filter(|d| d.paired == paired) {
+            for d in entries {
                 found = true;
                 bluetooth_row(ui, p, d, list.busy, input, out);
             }
             if !found {
-                msg(
+                radio_notice(
                     ui,
                     p,
-                    if paired {
-                        "No paired devices."
-                    } else if list.busy {
+                    if list.busy {
                         "Scanning…"
                     } else {
                         "No nearby devices. Put a device in pairing mode."
@@ -5149,8 +6581,12 @@ pub fn bluetooth_panel(
             }
         }
     });
-    footer.separator();
-    if footer.small_button("More Bluetooth settings").clicked() {
+    if radio_footer_link(
+        &mut footer,
+        p,
+        "bluetooth-settings",
+        "Windows Bluetooth settings",
+    ) {
         out.push(Command::Uri(uri::BLUETOOTH));
     }
     msg(&mut footer, p, "Pairing may show a Windows confirmation.");
@@ -5173,24 +6609,26 @@ fn bluetooth_remove_card(
         .iter()
         .find(|d| d.id == id)
         .map_or("this device", |d| d.name.as_str());
-    msg(
-        ui,
-        p,
-        &format!("Remove {name} from Windows paired devices?"),
-    );
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(!list.busy, Button::new("Remove device"))
-            .clicked()
-        {
-            out.push(Command::BluetoothUnpair(id));
-            input.confirm_remove = None;
-        }
-        if ui.button("Cancel").clicked() {
-            input.confirm_remove = None;
-        }
+    radio_card(ui, p, |ui| {
+        section(ui, p, "Remove paired device?");
+        msg(
+            ui,
+            p,
+            &format!("Remove {name} from Windows paired devices?"),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!list.busy, Button::new("Remove device"))
+                .clicked()
+            {
+                out.push(Command::BluetoothUnpair(id));
+                input.confirm_remove = None;
+            }
+            if ui.button("Cancel").clicked() {
+                input.confirm_remove = None;
+            }
+        });
     });
-    ui.separator();
 }
 
 fn bluetooth_row(
@@ -5202,39 +6640,42 @@ fn bluetooth_row(
     out: &mut Vec<Command>,
 ) {
     ui.push_id(&d.id, |ui| {
-        let Some(RowRects {
-            row: r,
-            label,
-            action,
-        }) = row_rects(ui, 48.0, 84.0)
-        else {
-            return;
-        };
-        let mut row = sub_ui(ui, r);
-        if d.connected {
-            row.painter().rect_filled(r, 6.0, p.tile);
-        }
-        glyph(
-            row.painter(),
-            pos2(r.left() + 17.0, r.center().y),
-            Icon::Bluetooth,
-            if d.connected { p.accent } else { p.text },
-        );
         let detail = match (d.connected, d.paired) {
             (true, _) => "Connected",
             (false, true) => "Paired",
             (false, false) => "Available",
         };
-        fitted(row.painter(), line_rect(label, -8.0), &d.name, 14.0, p.text);
-        fitted(row.painter(), line_rect(label, 9.0), detail, 11.0, p.muted);
-        row.interact(label, Id::new(("device-name", &d.id)), Sense::hover())
-            .on_hover_text(&d.name);
+        let Some(RowRects { action, .. }) =
+            radio_list_row(ui, p, Icon::Bluetooth, &d.name, detail, d.connected, 82.0)
+        else {
+            return;
+        };
         if d.paired {
-            if row.put(action, Button::new("Remove")).clicked() && !busy {
+            if hub_button(
+                ui,
+                action,
+                p,
+                "bt-remove",
+                "Remove",
+                &format!("Remove {}", d.name),
+                !busy,
+                None,
+            ) {
                 input.confirm_remove = Some(d.id.clone());
                 input.scroll_to_bluetooth_choice = true;
             }
-        } else if d.can_pair && row.put(action, Button::new("Pair")).clicked() && !busy {
+        } else if d.can_pair
+            && hub_button(
+                ui,
+                action,
+                p,
+                "bt-pair",
+                "Pair",
+                &format!("Pair {}", d.name),
+                !busy,
+                None,
+            )
+        {
             out.push(Command::BluetoothPair(d.id.clone()));
         }
     });
@@ -6319,9 +7760,18 @@ fn legacy_launcher(
         }
         if !query.is_empty() && settings.launcher_settings_search && show_apps {
             let q = query.to_lowercase();
-            let topbar = ["topbar", "top bar", "menu bar", "battery percentage"]
-                .iter()
-                .any(|name| q.contains(*name));
+            let topbar = [
+                "topbar",
+                "top bar",
+                "menu bar",
+                "battery percentage",
+                "notch",
+                "activity hub",
+                "control center colors",
+                "notch color",
+            ]
+            .iter()
+            .any(|name| q.contains(*name));
             if topbar && ui.button("Settings · TopBar").clicked() {
                 open_settings_link(ui.ctx(), SettingsTab::Appearance, DesktopPage::Topbar);
                 out.push(Command::Settings);
@@ -6337,24 +7787,22 @@ fn legacy_launcher(
                 if q.len() >= 2
                     && (entry.label.to_lowercase().contains(&q)
                         || entry.keywords.contains(q.as_str()))
+                    && ui.button(format!("Settings · {}", entry.label)).clicked()
                 {
-                    if ui.button(format!("Settings · {}", entry.label)).clicked() {
-                        open_settings_link(ui.ctx(), SettingsTab::Appearance, entry.page);
-                        ui.ctx()
-                            .data_mut(|d| d.insert_temp(Id::new("dock-icons-topbar"), false));
-                        out.push(Command::Settings);
-                    }
+                    open_settings_link(ui.ctx(), SettingsTab::Appearance, entry.page);
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(Id::new("dock-icons-topbar"), false));
+                    out.push(Command::Settings);
                 }
             }
             for entry in catalog::GENERAL {
                 if q.len() >= 2
                     && (entry.label.to_lowercase().contains(&q)
                         || entry.keywords.contains(q.as_str()))
+                    && ui.button(format!("Settings · {}", entry.label)).clicked()
                 {
-                    if ui.button(format!("Settings · {}", entry.label)).clicked() {
-                        open_settings_link(ui.ctx(), SettingsTab::System, entry.page);
-                        out.push(Command::Settings);
-                    }
+                    open_settings_link(ui.ctx(), SettingsTab::System, entry.page);
+                    out.push(Command::Settings);
                 }
             }
         }
@@ -7623,7 +9071,8 @@ mod tests {
                 },
             );
         });
-        assert!(long.dock_title > short.dock_title && long.topbar > short.topbar);
+        assert!(long.dock_title > short.dock_title);
+        assert!(long.dock_artist > short.dock_artist);
         let small = media_slot_width(1000.0, short.dock_title.max(short.dock_artist), 48.0);
         let large = media_slot_width(1000.0, long.dock_title.max(long.dock_artist), 48.0);
         assert!(large > small && large <= MEDIA_MAX_SLOT);
@@ -7687,11 +9136,101 @@ mod tests {
             pos2(10., 10.),
             vec2(QUICK_WIDTH, QUICK_HEIGHT),
         ));
-        click(
-            lay.tile_rect(0, 0).left_center() + vec2(40.0, 0.0),
-            |events| simulate_quick(&ctx, events, &mut commands, false),
-        );
-        assert!(matches!(commands.as_slice(), [Command::Wifi(false)]));
+        for (row, page) in [(0, Page::Wifi), (1, Page::Bluetooth)] {
+            for x in [
+                lay.tile_rect(row, 0).left() + 40.0,
+                lay.tile_rect(row, 0).right() - TILE_DETAIL_W / 2.0,
+            ] {
+                commands.clear();
+                click(pos2(x, lay.tile_rect(row, 0).center().y), |events| {
+                    simulate_quick(&ctx, events, &mut commands, false)
+                });
+                assert!(
+                    matches!(commands.as_slice(), [Command::View(found)] if *found == page),
+                    "{commands:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hub_radio_tiles_open_details_without_toggling_radios() {
+        use crate::settings::HubTile;
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(HUB_WIDTH, 200.0));
+        let mut preferences = Settings::default();
+        preferences.hub_tile_order = HubTile::ALL.to_vec();
+        preferences.hub_hidden_tiles = HubTile::ALL
+            .iter()
+            .copied()
+            .filter(|t| !matches!(t, HubTile::Wifi | HubTile::Bluetooth))
+            .collect();
+        for status in [Some(true), Some(false), None] {
+            let ctx = Context::default();
+            let radios = RadioSnapshot {
+                wifi: status,
+                bluetooth: status,
+                ..Default::default()
+            };
+            let power = PowerState::default();
+            let audio = AudioState::default();
+            let net = NetState::default();
+            let mut commands = Vec::new();
+            let render = |events, out: &mut Vec<Command>| {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(rect.expand(10.0)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default()
+                            .frame(Frame::none())
+                            .show(ctx, |ui| {
+                                let _ = activity_controls(
+                                    ui,
+                                    rect,
+                                    State {
+                                        power: &power,
+                                        audio: &audio,
+                                        net: &net,
+                                        radios: &radios,
+                                        native_switches: Default::default(),
+                                        brightness: None,
+                                        health: None,
+                                        notice: None,
+                                        light: false,
+                                    },
+                                    &preferences,
+                                    true,
+                                    None,
+                                    None,
+                                    1.0,
+                                    false,
+                                    true,
+                                    None,
+                                    out,
+                                );
+                            });
+                    },
+                );
+            };
+            render(vec![], &mut commands);
+            assert!(commands.is_empty());
+            // Body begins below the separate fixed header. These coordinates
+            // are safely inside each card's main (not arrow) hit area.
+            let y = rect.top() + 13.0 + HUB_HEADER + 8.0 + 28.0;
+            for (x, page) in [
+                (rect.left() + 60.0, Page::Wifi),
+                (rect.center().x + 60.0, Page::Bluetooth),
+            ] {
+                commands.clear();
+                click(pos2(x, y), |events| render(events, &mut commands));
+                assert!(
+                    matches!(commands.as_slice(), [Command::View(found)] if *found == page),
+                    "{commands:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8092,6 +9631,11 @@ mod tests {
                 catalog::ABOUT
                     .iter()
                     .map(|entry| (SettingsTab::About, entry.label)),
+            )
+            .chain(
+                catalog::SAFETY
+                    .iter()
+                    .map(|entry| (SettingsTab::Privacy, entry.label)),
             )
             .collect();
         for light in [true, false] {
@@ -8594,7 +10138,7 @@ mod panel_regressions {
     pub(super) fn check_paint_bounds(ctx: &Context, output: FullOutput, panel: Rect) {
         for primitive in ctx.tessellate(output.shapes, output.pixels_per_point) {
             if let epaint::Primitive::Mesh(mesh) = primitive.primitive {
-                for tri in mesh.indices.chunks_exact(3) {
+                for tri in mesh.indices.as_chunks::<3>().0 {
                     let r = Rect::from_points(&[
                         mesh.vertices[tri[0] as usize].pos,
                         mesh.vertices[tri[1] as usize].pos,
@@ -8606,6 +10150,105 @@ mod panel_regressions {
                             panel.expand(1.5).contains_rect(r),
                             "paint outside panel: {r:?} vs {panel:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn connectivity_header_only_explicit_switch_changes_radio() {
+        for bluetooth in [false, true] {
+            for (state, busy) in [
+                (Some(true), false),
+                (Some(false), false),
+                (None, false),
+                (Some(true), true),
+            ] {
+                for (target, expected) in [
+                    (pos2(27.0, 27.0), 0),
+                    (pos2(270.0, 27.0), 1),
+                    (pos2(310.0, 82.0), 2),
+                    (pos2(120.0, 82.0), 3),
+                ] {
+                    let ctx = Context::default();
+                    let mut commands = Vec::new();
+                    let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(332.0, 150.0));
+                    let click = |pressed| Event::PointerButton {
+                        pos: target,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    for events in [
+                        vec![],
+                        vec![Event::PointerMoved(target), click(true)],
+                        vec![click(false)],
+                    ] {
+                        let _ = ctx.run(
+                            RawInput {
+                                screen_rect: Some(rect.expand(10.0)),
+                                events,
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                CentralPanel::default()
+                                    .frame(Frame::none())
+                                    .show(ctx, |ui| {
+                                        let mut child = sub_ui(ui, rect);
+                                        child.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                        network_header(
+                                            &mut child,
+                                            quick_palette(false),
+                                            RadioHeader {
+                                                label: if bluetooth {
+                                                    "Bluetooth"
+                                                } else {
+                                                    "Wi-Fi"
+                                                },
+                                                icon: if bluetooth {
+                                                    Icon::Bluetooth
+                                                } else {
+                                                    Icon::Wifi
+                                                },
+                                                state,
+                                                busy,
+                                                scan_label: "Refresh",
+                                                toggle: if bluetooth {
+                                                    Command::Bluetooth
+                                                } else {
+                                                    Command::Wifi
+                                                },
+                                                scan: if bluetooth {
+                                                    Command::BluetoothScan
+                                                } else {
+                                                    Command::WifiScan
+                                                },
+                                            },
+                                            &mut commands,
+                                        );
+                                    });
+                            },
+                        );
+                    }
+                    match expected {
+                        0 => assert!(matches!(commands.as_slice(), [Command::Quick])),
+                        1 if !busy && state != Some(false) => {
+                            assert!(if bluetooth {
+                                matches!(commands.as_slice(), [Command::BluetoothScan])
+                            } else {
+                                matches!(commands.as_slice(), [Command::WifiScan])
+                            });
+                        }
+                        2 if !busy && state.is_some() => {
+                            let requested = !state.unwrap();
+                            assert!(if bluetooth {
+                                matches!(commands.as_slice(), [Command::Bluetooth(on)] if *on == requested)
+                            } else {
+                                matches!(commands.as_slice(), [Command::Wifi(on)] if *on == requested)
+                            });
+                        }
+                        _ => assert!(commands.is_empty(), "unexpected radio action: {commands:?}"),
                     }
                 }
             }
@@ -8655,6 +10298,7 @@ mod panel_regressions {
                                                 ui,
                                                 rect,
                                                 light,
+                                                None,
                                                 &radio,
                                                 &bt,
                                                 &mut input,
@@ -8665,6 +10309,7 @@ mod panel_regressions {
                                                 ui,
                                                 rect,
                                                 light,
+                                                None,
                                                 &radio,
                                                 &wifi,
                                                 &mut input,

@@ -121,6 +121,15 @@ mod tests {
         assert!(!a.dormant(2));
     }
     #[test]
+    fn removed_displays_do_not_accumulate_activity_state() {
+        let now = Instant::now();
+        let mut activity = Activity::new(now);
+        activity.activate(Some(2), now);
+        activity.sample(now + CHECK_INTERVAL, None, &[1], Some(1));
+        assert!(!activity.recent.contains_key(&2));
+        assert!(!activity.dormant(2));
+    }
+    #[test]
     fn idle_session_is_not_a_freeze() {
         let now = Instant::now();
         let mut a = Activity::new(now);

@@ -1,8 +1,51 @@
 //! Compact DesktopUI status surface. All coordinates come from the selected
 //! monitor's physical bounds; a separate AppBar reserves shortcut space.
 use super::*;
+use crate::settings::{
+    blend_rgb, contrast_ratio, muted_rgb, notch_opacity_alpha, opaque_rgb, readable_rgb,
+    visible_accent_rgb, NotchBlur, NotchLayout, NotchMotion, NOTCH_PANEL_WIDTH,
+};
 
 const HEIGHT: f32 = 30.0;
+fn rgb_color(rgb: [u8; 3]) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+#[derive(Clone, Copy)]
+struct NotchPaintColors {
+    background: Color32,
+    foreground: Color32,
+    muted: Color32,
+    accent: Color32,
+    hover: Color32,
+    icon_surface: Color32,
+    charging: Color32,
+}
+impl NotchPaintColors {
+    fn new(settings: &Settings) -> Self {
+        let bg = settings.notch_background_rgb();
+        let text = readable_rgb(bg);
+        let accent = visible_accent_rgb(settings.notch_accent, bg);
+        let muted = muted_rgb(bg);
+        let tint = |target, amount| {
+            let mixed = opaque_rgb(blend_rgb(bg, target, amount));
+            if contrast_ratio(mixed, text) >= 4.5 && contrast_ratio(mixed, muted) >= 4.5 {
+                mixed
+            } else {
+                bg
+            }
+        };
+        Self {
+            background: rgb_color(bg),
+            foreground: rgb_color(text),
+            muted: rgb_color(muted),
+            accent: rgb_color(accent),
+            hover: rgb_color(tint(text, 0.075)),
+            icon_surface: rgb_color(tint(accent, 0.15)),
+            charging: rgb_color(visible_accent_rgb([93, 213, 155], bg)),
+        }
+    }
+}
 const BUTTON: f32 = 31.0;
 
 // Physical layout and battery flags are shared with native/topbar.cpp.
@@ -21,6 +64,8 @@ const MEDIA_PLAY: i32 = 13;
 const MEDIA_PAUSE: i32 = 14;
 // Click event only; this is never submitted as a drawable item.
 const MEDIA_RETURN: i32 = 15;
+const TIMER_ACTION: i32 = 19;
+const HUB_ACTION: i32 = 20;
 // Action-specific flag: MEDIA_OPEN has a cover and a two-line label.
 const MEDIA_DETAILS: u32 = 16;
 const MEDIA_COVER_SIZE: f32 = 24.0;
@@ -30,8 +75,8 @@ const MEDIA_MIN_DETAILS_WIDTH: f32 = 94.0;
 
 fn item_slot(action: i32) -> i32 {
     match action {
-        5 => 0,
-        MEDIA_OPEN..=MEDIA_PAUSE => 2,
+        5 | 16 => 0,
+        MEDIA_OPEN..=MEDIA_PAUSE | TIMER_ACTION | HUB_ACTION => 2,
         _ => 1,
     }
 }
@@ -40,13 +85,18 @@ fn item_label(action: i32) -> &'static str {
     match action {
         0 => "Date & Time",
         1 => "Control Center",
-        2 => "Search",
+        2 => "Universal Search",
+        TIMER_ACTION => "Focus Timer",
+        HUB_ACTION => "DesktopUI Activity Hub",
         3 | 8 => "Internet",
         4 | MEDIA_PLAY => "Play",
         7 | MEDIA_PAUSE => "Pause",
         5 => "File Explorer",
+        17 => "CalenderUI",
+        18 => "Windows Widgets",
+        16 => "Beta: TopBar is experimental. Some Windows configurations may behave differently.",
         BATTERY_ACTION => "Battery",
-        MEDIA_OPEN => "Open media application",
+        MEDIA_OPEN => "Open Control Center",
         MEDIA_PREVIOUS => "Previous Track",
         MEDIA_NEXT => "Next Track",
         _ => "",
@@ -292,30 +342,39 @@ fn native_items(
     for enabled in [
         settings.top_bar_search,
         settings.top_bar_wifi,
-        settings.top_bar_media && center_title.is_none(),
+        settings.widget_calendar,
+        settings.show_widgets,
     ] {
         if enabled {
             required += px(BUTTON);
         }
     }
-    if settings.top_bar_battery {
+    if settings.widget_battery && settings.top_bar_battery {
         required += px(battery.width);
     }
     let file_fits = settings.top_bar_file && right >= file_right + px(2.0) + required;
-    let boundary = if file_fits {
+    let beta_fits = file_fits && right >= file_right + px(48.0) + required;
+    let boundary = if beta_fits {
+        file_right + px(48.0)
+    } else if file_fits {
         file_right + px(2.0)
     } else {
         left
     };
     if file_fits {
         items.push(NativeItem::new(5, left, file_right, "File"));
+        if beta_fits {
+            items.push(NativeItem::new(16, file_right, boundary, "Beta"));
+        }
     }
     let clock_width = if settings.top_bar_date && settings.show_clock {
         176.0
     } else {
         100.0
     };
-    let show_clock = !clock.is_empty() && right - boundary >= required + px(clock_width);
+    let show_clock = settings.widget_clock
+        && !clock.is_empty()
+        && right - boundary >= required + px(clock_width);
     let mut add = |action: i32, label: &str, width: f32, battery: Option<&BatteryDisplay>| {
         let width = px(width);
         if right - width < boundary {
@@ -333,17 +392,21 @@ fn native_items(
         add(0, clock, clock_width, None);
     }
     add(1, "", 32.0, None);
+    if settings.widget_calendar {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        add(17, &now.wDay.to_string(), BUTTON, None);
+    }
+    if settings.show_widgets {
+        add(18, "", BUTTON, None);
+    }
     if settings.top_bar_search {
         add(2, "", BUTTON, None);
     }
-    if settings.top_bar_battery {
+    if settings.widget_battery && settings.top_bar_battery {
         add(BATTERY_ACTION, &battery.text, battery.width, Some(battery));
     }
     if settings.top_bar_wifi {
         add(if wifi_off { 8 } else { 3 }, "", BUTTON, None);
-    }
-    if settings.top_bar_media && center_title.is_none() {
-        add(if playing { 7 } else { 4 }, "", BUTTON, None);
     }
     if let Some(title) = center_title {
         // Reserve only the symmetric space between File and status controls.
@@ -385,6 +448,429 @@ fn native_items(
         }
     }
     items
+}
+
+/// Keep a fixed centered footprint between the two transparent status groups.
+fn activity_bounds(
+    items: &[NativeItem],
+    width: i32,
+    scale: f32,
+    layout: NotchLayout,
+) -> Option<(i32, i32)> {
+    let px = |dip: f32| (dip * scale).round().max(1.0) as i32;
+    let left = items
+        .iter()
+        .filter(|i| item_slot(i.action) == 0)
+        .map(|i| i.right)
+        .max()
+        .unwrap_or(0)
+        + px(8.0);
+    let right = items
+        .iter()
+        .filter(|i| item_slot(i.action) == 1)
+        .map(|i| i.left)
+        .min()
+        .unwrap_or(width)
+        - px(8.0);
+    let mid = width / 2;
+    let room = 2 * (mid - left).min(right - mid).max(0);
+    let size = room.min(px(layout.envelope()));
+    (size >= px(64.0)).then_some((mid - size / 2, mid - size / 2 + size))
+}
+
+/// On narrow/high-DPI monitors, give the real notch a small protected center
+/// gap. Retain every status item that fits; the notch itself is a Control
+/// Center button, so the right-side duplicate can be omitted if necessary.
+fn reserve_notch_space(items: &mut Vec<NativeItem>, width: i32, scale: f32, layout: NotchLayout) {
+    let wanted = (layout.idle_width * scale).round() as i32;
+    if activity_bounds(items, width, scale, layout).is_some_and(|(l, r)| r - l >= wanted) {
+        return;
+    }
+    let gap = ((layout.idle_width + 16.0) * scale).round() as i32;
+    let gap = gap.min(width.max(0));
+    let left = width / 2 - gap / 2;
+    let right = left + gap;
+    items.retain(|item| item.right <= left || item.left >= right);
+}
+
+/// Pixel-perfect, centered silhouette: sloped shoulders at the screen edge,
+/// straight body, and a curved lower edge. Rows with equal extents are merged
+/// so Windows only needs a small number of region pieces during an animation.
+pub(super) fn notch_regions(
+    bounds: (i32, i32, i32, i32),
+    scale: f32,
+) -> Vec<crate::geometry::HitRegion> {
+    let (l, t, r, b) = bounds;
+    let width = r - l;
+    let height = b - t;
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let shoulder = (12.0 * scale)
+        .min(width as f32 / 6.0)
+        .min(height as f32 / 3.0);
+    let radius = (18.0 * scale)
+        .min(width as f32 / 5.0)
+        .min(height as f32 / 3.0);
+    let mut regions: Vec<crate::geometry::HitRegion> = Vec::new();
+    let mut append = |first: i32, end: i32, inset: i32| {
+        let inset = inset.min((width - 1) / 2);
+        let (a, z) = (l + inset, r - inset);
+        if let Some(last) = regions.last_mut() {
+            if last.bounds.0 == a && last.bounds.2 == z && last.bounds.3 == t + first {
+                last.bounds.3 = t + end;
+                return;
+            }
+        }
+        regions.push(crate::geometry::HitRegion::rect((a, t + first, z, t + end)));
+    };
+    let inset_at = |row: i32| {
+        let y = row as f32 + 0.5;
+        let f = (y / shoulder.max(1.0)).clamp(0.0, 1.0);
+        let side = shoulder * f * f * (3.0 - 2.0 * f);
+        let dy = (y - (height as f32 - radius)).max(0.0).min(radius);
+        let bottom = radius - (radius * radius - dy * dy).max(0.0).sqrt();
+        (side + bottom).round() as i32
+    };
+    // The straight middle is a single band. During a 300%-DPI Control
+    // Center reveal there is no reason to walk hundreds of identical rows.
+    let top_end = (shoulder.max(1.0) - 0.5).ceil().clamp(0.0, height as f32) as i32;
+    let bottom_start = (height as f32 - radius - 0.5)
+        .ceil()
+        .clamp(top_end as f32, height as f32) as i32;
+    for row in 0..top_end {
+        append(row, row + 1, inset_at(row));
+    }
+    if top_end < bottom_start {
+        append(top_end, bottom_start, inset_at(top_end));
+    }
+    for row in bottom_start..height {
+        append(row, row + 1, inset_at(row));
+    }
+    regions
+}
+
+/// A normal titled maximized application must not hide the notch. A
+/// borderless foreground surface covering this monitor (even if marked
+/// maximized) and conventional fullscreen windows do. Other displays stay
+/// visible. This intentionally uses geometry/style, not app-name guesses.
+fn notch_fullscreen_cover(foreground: Option<(RECT, bool)>, borderless: bool, full: RECT) -> bool {
+    foreground.is_some_and(|(r, maximized)| {
+        (!maximized || borderless)
+            && crate::dock_features::covers_display(
+                [r.left, r.top, r.right, r.bottom],
+                [full.left, full.top, full.right, full.bottom],
+            )
+    })
+}
+
+// A finite, time-based transition avoids overshoot across neighboring controls
+// and does not depend on the bottom dock's magnification or visibility spring.
+// Retarget from the currently displayed width, never restart for a track change
+// with the same target width. No animation repaint is needed once settled.
+const ACTIVITY_EXPAND: Duration = Duration::from_millis(390);
+const ACTIVITY_COLLAPSE: Duration = Duration::from_millis(340);
+
+#[derive(Clone, Copy)]
+struct ActivityMotion {
+    from: f32,
+    target: f32,
+    started: Instant,
+    duration: Duration,
+    profile: NotchMotion,
+}
+
+impl ActivityMotion {
+    fn at(width: f32, now: Instant) -> Self {
+        Self {
+            from: width,
+            target: width,
+            started: now,
+            duration: Duration::ZERO,
+            profile: NotchMotion::Adaptive,
+        }
+    }
+
+    fn width(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= self.duration {
+            return self.target;
+        }
+        let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        self.from + (self.target - self.from) * self.profile.ease(t)
+    }
+
+    fn retarget(
+        &mut self,
+        target: f32,
+        now: Instant,
+        animate: bool,
+        scale: f32,
+        speed: f32,
+        profile: NotchMotion,
+    ) {
+        if !animate {
+            if self.target != target || self.from != target {
+                *self = Self::at(target, now);
+            }
+        } else if (target - self.target).abs() >= 0.5 {
+            let from = self.width(now);
+            let distance = (target - from).abs() / scale.max(0.1);
+            if distance < 0.5 {
+                *self = Self::at(target, now);
+                return;
+            }
+            // Small hover changes finish sooner than a full start/stop
+            // transition; timings are independent of DPI and frame rate.
+            let full = if target > from {
+                ACTIVITY_EXPAND
+            } else {
+                ACTIVITY_COLLAPSE
+            };
+            let fraction = (distance / 148.0).clamp(0.0, 1.0).sqrt();
+            let duration = Duration::from_millis(
+                ((full.as_millis() as f32 * fraction).max(140.0) / speed.max(0.5))
+                    .round()
+                    .max(70.0) as u64,
+            );
+            *self = Self {
+                from,
+                target,
+                started: now,
+                duration,
+                profile,
+            };
+        }
+    }
+
+    fn moving(&self, now: Instant) -> bool {
+        self.from != self.target && now.saturating_duration_since(self.started) < self.duration
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NotchFrameSample {
+    at: Instant,
+    width: f32,
+    envelope: f32,
+    scale_bits: u32,
+}
+
+impl NotchFrameSample {
+    fn choose(
+        previous: Option<Self>,
+        now: Instant,
+        width: f32,
+        envelope: f32,
+        scale: f32,
+        moving: bool,
+        interval: Duration,
+    ) -> Self {
+        if let Some(old) = previous {
+            if moving
+                && old.envelope == envelope
+                && old.scale_bits == scale.to_bits()
+                && now.saturating_duration_since(old.at) < interval
+            {
+                return old;
+            }
+        }
+        Self {
+            at: now,
+            width,
+            envelope,
+            scale_bits: scale.to_bits(),
+        }
+    }
+}
+
+/// Current and at most one outgoing visual snapshot, shared by all
+/// configured notches. Each retains its own title, artist and cover.
+/// The outgoing texture handle is released when its transition completes.
+#[derive(Clone)]
+struct NotchTrack {
+    artwork: Option<TextureHandle>,
+    // Reuse the encoded item and texture while playback metadata has not changed.
+    metadata: Arc<(String, String, String, String)>,
+    // Decode once at a metadata change instead of every animation frame.
+    labels: Arc<(String, String)>,
+}
+
+impl NotchTrack {
+    fn same_song(&self, other: &Self) -> bool {
+        self.metadata.0 == other.metadata.0
+            && self.metadata.1 == other.metadata.1
+            && self.metadata.3 == other.metadata.3
+    }
+}
+
+#[derive(Clone)]
+struct NotchMediaFade {
+    track: Option<NotchTrack>,
+    outgoing: Option<NotchTrack>,
+    song_since: Instant,
+    song_duration: Duration,
+    song_profile: NotchMotion,
+    play_profile: NotchMotion,
+    from: f32,
+    playing: bool,
+    since: Instant,
+    duration: Duration,
+}
+
+impl NotchMediaFade {
+    fn new(now: Instant) -> Self {
+        Self {
+            track: None,
+            outgoing: None,
+            song_since: now,
+            song_duration: Duration::ZERO,
+            song_profile: NotchMotion::Adaptive,
+            play_profile: NotchMotion::Adaptive,
+            from: 0.0,
+            playing: false,
+            since: now,
+            duration: Duration::ZERO,
+        }
+    }
+
+    fn opacity(&self, now: Instant) -> f32 {
+        let target = if self.playing { 1.0 } else { 0.0 };
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed >= self.duration {
+            return target;
+        }
+        let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        self.from + (target - self.from) * self.play_profile.ease(t)
+    }
+
+    fn song_mix(&self, now: Instant) -> f32 {
+        if self.outgoing.is_none() || self.song_duration.is_zero() {
+            return 1.0;
+        }
+        self.song_profile.ease(
+            now.saturating_duration_since(self.song_since).as_secs_f32()
+                / self.song_duration.as_secs_f32(),
+        )
+    }
+
+    fn moving(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) < self.duration || self.song_mix(now) < 1.0
+    }
+
+    fn update(
+        &mut self,
+        live: Option<NotchTrack>,
+        now: Instant,
+        animate: bool,
+        speed: f32,
+        profile: NotchMotion,
+    ) {
+        let playing = live.is_some();
+        if !animate {
+            self.playing = playing;
+            self.track = live;
+            self.outgoing = None;
+            self.song_duration = Duration::ZERO;
+            self.from = if playing { 1.0 } else { 0.0 };
+            self.since = now;
+            self.duration = Duration::ZERO;
+            return;
+        }
+        if self.song_mix(now) >= 1.0 {
+            self.outgoing = None;
+        }
+        if playing != self.playing {
+            let from = self.opacity(now);
+            self.from = from;
+            self.playing = playing;
+            self.since = now;
+            self.play_profile = profile;
+            self.duration = Duration::from_millis(
+                ((if playing { 270.0_f32 } else { 250.0_f32 }) / speed.max(0.5)).round() as u64,
+            );
+        }
+        if let Some(live) = live {
+            if let Some(current) = self.track.as_ref().filter(|track| !track.same_song(&live)) {
+                // Rapid skips retain the dominant visible snapshot rather
+                // than building an unbounded queue of album textures.
+                let prior = if self.song_mix(now) < 0.5 {
+                    self.outgoing.as_ref().unwrap_or(current)
+                } else {
+                    current
+                };
+                self.outgoing = if prior.same_song(&live) || self.opacity(now) < 0.01 {
+                    None
+                } else {
+                    Some(prior.clone())
+                };
+                self.song_since = now;
+                self.song_profile = profile;
+                self.song_duration =
+                    Duration::from_millis((260.0_f32 / speed.max(0.5)).round().max(80.0) as u64);
+            }
+            // A late thumbnail for the same song updates the incoming
+            // snapshot without starting a second song-change animation.
+            self.track = Some(live);
+        } else if self.opacity(now) <= 0.0 {
+            self.track = None;
+            self.outgoing = None;
+        }
+    }
+}
+
+fn activity_media_item(bounds: (i32, i32), scale: f32, title: &str, artist: &str) -> NativeItem {
+    let mut item = NativeItem::new(MEDIA_OPEN, bounds.0, bounds.1, title);
+    // Even the minimum hub width has room for the cover and a clipped text
+    // line. Draw the cover during the entire reveal instead of introducing
+    // it abruptly at the old, wide-layout threshold.
+    if (bounds.1 - bounds.0) as f32 >= (MEDIA_TEXT_INSET + 12.0) * scale {
+        item.battery_flags = MEDIA_DETAILS;
+        item.artist = encode_label(artist);
+    }
+    item
+}
+
+fn activity_span(width: i32, scale: f32, available: f32, spring_width: f32) -> (i32, i32) {
+    let span = spring_width
+        .round()
+        .clamp((64.0 * scale).min(available), available) as i32;
+    let left = width / 2 - span / 2;
+    (left, left + span)
+}
+
+#[cfg(test)]
+fn append_activity(
+    items: &mut Vec<NativeItem>,
+    bounds: (i32, i32),
+    scale: f32,
+    media: Option<(&str, &str, bool)>,
+    hover: bool,
+    timer: Option<&str>,
+) {
+    let (left, right) = bounds;
+    if let Some((title, artist, can_pause)) = media {
+        if hover {
+            let transport = (BUTTON * scale).round() as i32;
+            let button = can_pause && right - left >= (128.0 * scale).round() as i32;
+            let end = if button { right - transport } else { right };
+            let mut item = NativeItem::new(MEDIA_OPEN, left, end, title);
+            if end - left >= (MEDIA_MIN_DETAILS_WIDTH * scale).round() as i32 {
+                item.battery_flags = MEDIA_DETAILS;
+                item.artist = encode_label(artist);
+            }
+            items.push(item);
+            if button {
+                items.push(NativeItem::new(MEDIA_PAUSE, end, right, ""));
+            }
+        } else {
+            items.push(NativeItem::new(HUB_ACTION, left, right, "♫  Playing"));
+        }
+    } else if let Some(timer) = timer {
+        items.push(NativeItem::new(TIMER_ACTION, left, right, timer));
+    } else {
+        items.push(NativeItem::new(HUB_ACTION, left, right, "Activity"));
+    }
 }
 
 // The composition targets have their own origins. Keep the original
@@ -433,10 +919,16 @@ fn topbar_region(
 }
 
 fn topbar_button(ui: &Ui, rect: Rect, id: Id, label: &str, fg: Color32) -> Response {
-    // No filled hover capsule: the only permanent pixels are the artwork.
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-    if response.has_focus() && ui.input(|i| i.key_pressed(Key::Tab)) {
+    if label != "DesktopUI Activity Hub"
+        && label != "Open Control Center"
+        && (response.hovered() || response.is_pointer_button_down_on())
+    {
+        ui.painter()
+            .rect_filled(rect.shrink(2.0), 6.0, Color32::from_rgb(64, 71, 86));
+    }
+    if response.has_focus() {
         ui.painter()
             .rect_stroke(rect.shrink(2.0), 4.0, Stroke::new(1.0_f32, fg));
     }
@@ -759,7 +1251,7 @@ fn media_hover_text(action: i32, title: &str, artist: &str, source: &str) -> Str
     let artist = hover_metadata(artist, "Unknown artist");
     let source = hover_metadata(source, "Unknown app");
     if action == MEDIA_OPEN {
-        format!("{title}\nArtist: {artist}\nPlaying on: {source}\nClick to open app · Right-click to move to Dock")
+        format!("{title}\nArtist: {artist}\nPlaying on: {source}\nOpen Control Center · Right-click to move to Dock")
     } else {
         format!(
             "{}\n{title}\nArtist: {artist}\nPlaying on: {source}\nRight-click to move to Dock",
@@ -778,7 +1270,11 @@ fn offer_item_tooltips(
     let mut label = Vec::new();
     for item in items {
         label.clear();
-        if let Some(media) = media.filter(|_| item_slot(item.action) == 2) {
+        if item.action == TIMER_ACTION {
+            label.extend(item_label(TIMER_ACTION).encode_utf16());
+        } else if item.action == HUB_ACTION {
+            label.extend(item_label(HUB_ACTION).encode_utf16());
+        } else if let Some(media) = media.filter(|_| item_slot(item.action) == 2) {
             label.extend(
                 media_hover_text(item.action, &media.title, &media.artist, &media.source_name)
                     .encode_utf16(),
@@ -828,12 +1324,95 @@ impl DockApp {
         ctx.request_repaint();
     }
 
+    fn activity_media_enabled(&self) -> bool {
+        !self.safe_mode
+            && !self.presentation
+            && self.settings.widget_media
+            && self.settings.top_bar_enabled
+            && self.settings.top_bar_media
+    }
+
+    pub(super) fn activity_animation_enabled(&self) -> bool {
+        // The dock may be auto-hidden and the user may be listening without
+        // input; neither should disable this single short TopBar transition.
+        self.settings.animations
+            && self.settings.notch_motion != NotchMotion::Off
+            && !self.gaming_active
+            && !self.presentation
+            && !self.settings.low_resource_mode
+            && !self.settings.reduced_motion
+            && !self.settings.performance_profile.constrained()
+            && !self.app_quiet
+            && !self.environment.remote
+            && !(self.settings.follow_windows_motion && self.environment.reduced_motion)
+            && !(self.settings.battery_saver_mode && self.power.battery_saver)
+    }
+
+    pub(super) fn activity_lightweight(&self) -> bool {
+        // Read once, not on each animation frame. The environment sample is
+        // already refreshed by the root app; no new CPU or memory polling.
+        static FEW_THREADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let few_threads = *FEW_THREADS.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get() <= 4)
+                .unwrap_or(false)
+        });
+        self.settings.low_resource_mode
+            || self.settings.performance_profile.constrained()
+            || self.environment.remote
+            || (self.settings.adaptive_effects && self.power.battery_saver)
+            || self.settings.notch_motion.lightweight(
+                few_threads
+                    || self.environment.memory_constrained
+                    || self.environment.cpu_constrained,
+            )
+    }
+
+    /// Frosted is an explicit static-material choice, even on a low-core
+    /// machine. Sustained pressure, gaming, battery saving and explicit
+    /// lightweight preferences always disable the extra native surface.
+    pub(super) fn activity_blur_allowed(&self, mode: NotchBlur) -> bool {
+        mode.requested(self.settings.control_center_blur)
+            && !self.safe_mode
+            && !self.presentation
+            && !self.gaming_active
+            && !self.settings.low_resource_mode
+            && !self.settings.performance_profile.constrained()
+            && self.settings.notch_motion != NotchMotion::Lightweight
+            && !self.environment.remote
+            && !self.environment.memory_constrained
+            && !self.environment.cpu_constrained
+            && !self.power.battery_saver
+            && (mode == NotchBlur::Frosted || !self.activity_lightweight())
+    }
+
+    /// Use the active monitor and respect both the per-notch policy and the
+    /// global frame cap. Adaptive/lightweight effects can run at 30 Hz
+    /// without slowing the elapsed-time animation itself.
+    pub(super) fn activity_animation_interval(&self, mon: Mon) -> Duration {
+        let cap = if self.activity_lightweight() {
+            30
+        } else if self.settings.performance_profile == crate::performance::Profile::Quality
+            && self.settings.notch_motion != NotchMotion::Fast
+        {
+            90
+        } else {
+            60
+        };
+        let requested = match self.settings.frame_rate_limit {
+            0 => cap,
+            hz => hz.min(cap),
+        };
+        crate::dock_features::frame_budget(mon.refresh_hz, requested, false)
+    }
+
     // The preference is effective only when the main TopBar has room.
     // If it is disabled or a narrow display cannot fit the player, the dock
     // retains it rather than leaving playback controls inaccessible.
     pub(in crate::app) fn media_on_topbar_active(&self) -> bool {
         if self.safe_mode
             || self.presentation
+            || !self.settings.widget_media
             || !self.settings.show_media
             || !self.settings.media_on_topbar
             || !self.settings.top_bar_enabled
@@ -851,20 +1430,22 @@ impl DockApp {
         } else {
             ""
         };
-        native_items(
-            place.right - place.left,
-            (place.bottom - place.top) as f32 / HEIGHT,
+        let scale = (place.bottom - place.top) as f32 / HEIGHT;
+        let width = place.right - place.left;
+        let mut items = native_items(
+            width,
+            scale,
             &self.settings,
             &battery,
             clock,
             false,
             false,
-            Some("Media"),
-            "Artist",
+            None,
+            "",
             0.0,
-        )
-        .iter()
-        .any(|i| i.action == MEDIA_OPEN)
+        );
+        reserve_notch_space(&mut items, width, mon.scale(), self.settings.notch_layout());
+        activity_bounds(&items, width, mon.scale(), self.settings.notch_layout()).is_some()
     }
 
     pub(in crate::app) fn change_media_location(&mut self, ctx: &Context, to_top: bool) {
@@ -980,6 +1561,7 @@ impl DockApp {
     pub(crate) fn open_media_source(&mut self, ctx: &Context, origin: MediaOpenOrigin) {
         self.pending_media_open = None;
         if self.safe_mode
+            || !self.settings.widget_media
             || !self.settings.show_media
             || self.media_on_topbar_active() != (origin == MediaOpenOrigin::Topbar)
         {
@@ -1014,6 +1596,7 @@ impl DockApp {
         // A delayed catalogue lookup must remain tied to the same visible
         // player and session, whether the click came from the dock or TopBar.
         if self.safe_mode
+            || !self.settings.widget_media
             || !self.settings.show_media
             || self.media_on_topbar_active() != (*origin == MediaOpenOrigin::Topbar)
             || self
@@ -1037,20 +1620,19 @@ impl DockApp {
         }
     }
 
-    fn topbar_items(&self, place: RECT, native: bool) -> (Vec<NativeItem>, BatteryDisplay) {
+    fn topbar_items(&self, mon: Mon, place: RECT) -> (Vec<NativeItem>, BatteryDisplay) {
         let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let mut clock = String::new();
         if self.settings.top_bar_date {
-            if native {
-                clock = format!("{}/{} ", now.wMonth, now.wDay);
-            } else {
-                let months = [
-                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
-                    "Dec",
-                ];
-                if let Some(month) = months.get(usize::from(now.wMonth.saturating_sub(1))) {
-                    clock = format!("{month} {} ", now.wDay);
-                }
+            let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            let months = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            if let (Some(day), Some(month)) = (
+                days.get(usize::from(now.wDayOfWeek)),
+                months.get(usize::from(now.wMonth.saturating_sub(1))),
+            ) {
+                clock = format!("{day} {month} {}  ", now.wDay);
             }
         }
         if self.settings.show_clock {
@@ -1061,38 +1643,986 @@ impl DockApp {
             ));
         }
         let battery = BatteryDisplay::new(&self.power, &self.settings);
-        let title = self
-            .media
-            .as_ref()
-            .and_then(|m| m.title.lines().next())
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or("Now playing");
-        let moved = self.media_on_topbar_active();
-        let artist = if moved {
-            self.media.as_ref().map_or_else(
-                || "No active player".to_owned(),
-                |media| {
-                    platform::media::fit_artist_source(&media.artist, &media.source_name, |label| {
-                        label.encode_utf16().count() <= 62
-                    })
-                },
-            )
-        } else {
-            String::new()
-        };
-        let items = native_items(
-            place.right - place.left,
-            (place.bottom - place.top) as f32 / HEIGHT,
+        let width = place.right - place.left;
+        let scale = (place.bottom - place.top) as f32 / HEIGHT;
+        let mut items = native_items(
+            width,
+            scale,
             &self.settings,
             &battery,
             &clock,
             self.radios.wifi == Some(false),
-            self.media.as_ref().is_some_and(|m| m.playing),
-            moved.then_some(title),
-            &artist,
-            self.media_text_widths.topbar,
+            false,
+            None,
+            "",
+            0.0,
         );
+        reserve_notch_space(&mut items, width, mon.scale(), self.settings.notch_layout());
         (items, battery)
+    }
+
+    pub(super) fn current_notch_width(&self, ctx: &Context, mon: Mon) -> i32 {
+        let id = Id::new(("activity-width-v3", mon.identity()));
+        let sample_id = Id::new(("activity-frame-v1", mon.identity()));
+        ctx.data(|d| {
+            d.get_temp::<NotchFrameSample>(sample_id)
+                .filter(|s| s.scale_bits == mon.scale().to_bits())
+                .map(|s| s.width)
+                .or_else(|| {
+                    d.get_temp::<ActivityMotion>(id)
+                        .map(|m| m.width(Instant::now()))
+                })
+        })
+        .unwrap_or(self.settings.notch_layout().idle_width * mon.scale())
+        .round()
+        .max(1.0) as i32
+    }
+
+    pub(super) fn notch_surface_ready(&self, ctx: &Context, mon: Mon) -> bool {
+        ctx.data(|d| d.get_temp::<bool>(Id::new(("notch-ready-v4", mon.identity()))))
+            .unwrap_or(false)
+    }
+
+    /// Shared by both the idle viewport and the opening/closing panel.
+    /// Keep the actual track/cover or compact controls in place while the
+    /// expanded content crossfades in, with no separate fake media state.
+    fn notch_volume_active(&self, now: Instant) -> bool {
+        self.settings.notch_volume
+            && self.audio.available
+            && self.notch_volume_until.is_some_and(|until| now < until)
+    }
+
+    fn paint_notch_volume(&self, painter: &Painter, rect: Rect, colors: NotchPaintColors) {
+        let safe = rect.shrink2(vec2(16.0_f32.min(rect.width() * 0.15), 5.0));
+        if !safe.is_positive() {
+            return;
+        }
+        let p = painter.with_clip_rect(safe);
+        let level = if self.audio.level.is_finite() {
+            self.audio.level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let title = if self.audio.muted {
+            "Muted".into()
+        } else {
+            format!("Volume · {}%", (level * 100.0).round() as u32)
+        };
+        let center = safe.center();
+        if safe.width() < 120.0 || safe.height() < 20.0 {
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                title,
+                FontId::proportional(12.0),
+                colors.foreground,
+            );
+            return;
+        }
+        p.text(
+            pos2(safe.left() + 2.0, center.y - 4.0),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(11.5),
+            colors.foreground,
+        );
+        let bar = Rect::from_min_max(
+            pos2(safe.left() + 2.0, safe.bottom() - 5.0),
+            pos2(safe.right() - 2.0, safe.bottom() - 1.0),
+        );
+        p.rect_filled(bar, 2.0, colors.icon_surface);
+        let value = if self.audio.muted { 0.0 } else { level };
+        if value > 0.0 {
+            let fill = Rect::from_min_max(
+                bar.min,
+                pos2(bar.left() + bar.width() * value, bar.bottom()),
+            );
+            p.rect_filled(fill, 2.0, colors.accent);
+        }
+    }
+
+    fn paint_notch_idle(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        now: Instant,
+        colors: NotchPaintColors,
+    ) {
+        let safe = rect.shrink2(vec2(16.0_f32.min(rect.width() * 0.15), 3.0));
+        if !safe.is_positive() {
+            return;
+        }
+        let p = painter.with_clip_rect(safe);
+        let fg = colors.foreground;
+        let secondary = colors.muted;
+        let accent = colors.accent;
+        let center = safe.center();
+        let chevron = |at: Pos2| {
+            p.add(Shape::line(
+                vec![
+                    at + vec2(-3.5, -1.5),
+                    at + vec2(0.0, 2.0),
+                    at + vec2(3.5, -1.5),
+                ],
+                Stroke::new(1.4_f32, secondary),
+            ));
+        };
+
+        let charging = self.settings.notch_charging
+            && self.settings.widget_battery
+            && self.power.charging_known
+            && self.power.charging;
+        let timer = self.settings.notch_timer
+            && self.settings.widget_timer
+            && self.topbar_timer_until.is_some();
+        let label = if let Some(until) = self.topbar_timer_until.filter(|_| timer) {
+            let sec = until.saturating_duration_since(now).as_secs_f64().ceil() as u64;
+            format!("{:02}:{:02}", sec / 60, sec % 60)
+        } else if charging {
+            self.power
+                .percent
+                .map_or_else(|| "Charging".into(), |n| format!("Charging · {n}%"))
+        } else {
+            use crate::settings::NotchIdle;
+            match self.settings.notch_idle {
+                NotchIdle::Controls => "Controls".into(),
+                NotchIdle::Clock if self.settings.widget_clock => {
+                    let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+                    format_clock(time.wHour, time.wMinute, self.settings.clock_24h)
+                }
+                NotchIdle::Battery if self.settings.widget_battery => self
+                    .power
+                    .percent
+                    .filter(|_| self.power.battery_present != Some(false))
+                    .map_or_else(|| "Controls".into(), |n| format!("Battery · {n}%")),
+                NotchIdle::Minimal => String::new(),
+                _ => "Controls".into(),
+            }
+        };
+        let color = if charging && !timer {
+            colors.charging
+        } else {
+            accent
+        };
+        // Compact, original DesktopUI slider glyph; the rest of the notch
+        // stays quiet and readable even against a dark wallpaper.
+        let icon_center = if safe.width() >= 96.0 && !label.is_empty() {
+            pos2(safe.left() + 17.0, center.y)
+        } else {
+            center
+        };
+        let icon_side = safe.height().min(26.0);
+        let glyph_scale = (icon_side / 25.0).min(1.0);
+        let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(icon_side));
+        p.rect_filled(icon_rect, 8.0, colors.icon_surface);
+        for (y, x) in [(-4.0, -2.5), (4.0, 3.0)] {
+            p.line_segment(
+                [
+                    icon_center + vec2(-8.0, y) * glyph_scale,
+                    icon_center + vec2(8.0, y) * glyph_scale,
+                ],
+                Stroke::new(1.3_f32, secondary),
+            );
+            p.circle_filled(
+                icon_center + vec2(x, y) * glyph_scale,
+                2.7 * glyph_scale,
+                color,
+            );
+        }
+        if safe.width() >= 96.0 && !label.is_empty() {
+            let labels = Rect::from_min_max(
+                pos2(safe.left() + 35.0, safe.top()),
+                pos2(safe.right() - 15.0, safe.bottom()),
+            );
+            p.with_clip_rect(labels).text(
+                labels.left_center(),
+                Align2::LEFT_CENTER,
+                &label,
+                FontId::proportional(12.5),
+                fg,
+            );
+            chevron(pos2(safe.right() - 7.0, center.y));
+        }
+    }
+
+    fn live_notch_track(&self, cached: Option<&NotchTrack>) -> Option<NotchTrack> {
+        let m = self
+            .media
+            .as_ref()
+            .filter(|m| m.playing && self.activity_media_enabled())?;
+        if let Some(track) = cached {
+            let (title, artist, source_name, source_id) = &*track.metadata;
+            if title == &m.title
+                && artist == &m.artist
+                && source_name == &m.source_name
+                && source_id == &m.source_id
+            {
+                let mut next = track.clone();
+                if track.artwork.as_ref().map(|t| t.id())
+                    != self.media_artwork.as_ref().map(|t| t.id())
+                {
+                    next.artwork = self.media_artwork.clone();
+                }
+                return Some(next);
+            }
+        }
+        let artist = platform::media::fit_artist_source(&m.artist, &m.source_name, |label| {
+            label.encode_utf16().count() <= 62
+        });
+        let item = activity_media_item((0, NOTCH_PANEL_WIDTH as i32), 1.0, &m.title, &artist);
+        let labels = Arc::new((decode_label(&item.text), decode_label(&item.artist)));
+        Some(NotchTrack {
+            labels,
+            artwork: self.media_artwork.clone(),
+            metadata: Arc::new((
+                m.title.clone(),
+                m.artist.clone(),
+                m.source_name.clone(),
+                m.source_id.clone(),
+            )),
+        })
+    }
+
+    fn paint_notch_track(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        track: &NotchTrack,
+        colors: NotchPaintColors,
+    ) {
+        let safe = rect.shrink2(vec2(16.0_f32.min(rect.width() * 0.15), 3.0));
+        if !safe.is_positive() {
+            return;
+        }
+        let p = painter.with_clip_rect(safe);
+        let fg = colors.foreground;
+        let mut details = safe;
+        if safe.width() >= 176.0 {
+            details.max.x -= 18.0;
+            let at = pos2(safe.right() - 9.0, safe.center().y);
+            p.add(Shape::line(
+                vec![
+                    at + vec2(-3.5, -1.5),
+                    at + vec2(0.0, 2.0),
+                    at + vec2(3.5, -1.5),
+                ],
+                Stroke::new(1.4_f32, colors.muted),
+            ));
+        }
+        // Fixed text sizes and a single clipped galley per line: avoid a
+        // binary-search ellipsis layout on every pixel of the width reveal.
+        let x = if self.settings.notch_artwork {
+            let side = (details.height() - 4.0).clamp(1.0, 36.0);
+            let cover = Rect::from_center_size(
+                pos2(details.left() + side * 0.5 + 2.0, details.center().y),
+                vec2(side, side),
+            );
+            p.rect_filled(cover, 5.0, colors.icon_surface);
+            if let Some(image) = track.artwork.as_ref() {
+                let [w, h] = image.size();
+                if w > 0 && h > 0 {
+                    let fit = side / w.max(h) as f32;
+                    let fitted = Rect::from_center_size(
+                        cover.center(),
+                        vec2(w as f32 * fit, h as f32 * fit),
+                    );
+                    p.image(
+                        image.id(),
+                        fitted,
+                        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            } else {
+                let c = cover.center();
+                p.circle_filled(c + vec2(-2.5, 3.0), 2.5, fg);
+                p.line_segment(
+                    [c + vec2(0.0, 3.0), c + vec2(0.0, -6.0)],
+                    Stroke::new(1.5_f32, fg),
+                );
+                p.line_segment(
+                    [c + vec2(0.0, -6.0), c + vec2(4.0, -3.0)],
+                    Stroke::new(1.5_f32, fg),
+                );
+            }
+            cover.right() + 6.0
+        } else {
+            details.left() + 2.0
+        };
+        if x >= details.right() {
+            return;
+        }
+        let text = Rect::from_min_max(pos2(x, details.top()), details.right_bottom());
+        let p = p.with_clip_rect(text);
+        let (title, artist) = &*track.labels;
+        let small = details.height() < 28.0;
+        let large = details.height() >= 43.0;
+        let title_size = if small {
+            10.5
+        } else if large {
+            13.0
+        } else {
+            12.0
+        };
+        let artist_size = if small {
+            9.0
+        } else if large {
+            11.0
+        } else {
+            10.0
+        };
+        let two_lines = self.settings.notch_artist && !artist.is_empty();
+        for (label, size, color, y) in [
+            (
+                title,
+                title_size,
+                fg,
+                details.center().y - if two_lines { title_size * 0.5 } else { 0.0 },
+            ),
+            (
+                artist,
+                artist_size,
+                colors.muted,
+                details.center().y + artist_size * 0.65,
+            ),
+        ]
+        .into_iter()
+        .take(if two_lines { 2 } else { 1 })
+        {
+            let mut job = eframe::egui::text::LayoutJob::simple_singleline(
+                label.clone(),
+                FontId::proportional(size),
+                color,
+            );
+            job.wrap = eframe::egui::text::TextWrapping::truncate_at_width(text.width());
+            let galley = p.layout_job(job);
+            let top = y - galley.size().y * 0.5;
+            p.galley(pos2(x, top), galley, color);
+        }
+    }
+
+    pub(super) fn paint_notch_contents(&self, ui: &mut Ui, rect: Rect, now: Instant, opacity: f32) {
+        // The closing Control Center uses the same playback fade as the
+        // compact window. A play/pause during handoff must not flash old art.
+        let fade = ui
+            .ctx()
+            .data(|d| d.get_temp::<NotchMediaFade>(Id::new("desktopui-notch-media-fade")))
+            .unwrap_or_else(|| {
+                let mut fade = NotchMediaFade::new(now);
+                fade.update(
+                    self.live_notch_track(None),
+                    now,
+                    false,
+                    1.0,
+                    self.settings.notch_motion,
+                );
+                fade
+            });
+        let colors = NotchPaintColors::new(&self.settings);
+        // The expanded viewport paints the blended material underneath.
+        // Match the compact window's constant opacity for the handoff.
+        let alpha = f32::from(notch_opacity_alpha(self.settings.notch_opacity)) / 255.0;
+        self.paint_notch_fade(ui, rect, now, false, opacity * alpha, &fade, colors);
+    }
+
+    fn paint_notch_fade(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        now: Instant,
+        hovered: bool,
+        parent_opacity: f32,
+        fade: &NotchMediaFade,
+        colors: NotchPaintColors,
+    ) {
+        if self.notch_volume_active(now) {
+            let mut layer = ui.new_child(UiBuilder::new().max_rect(rect));
+            layer.set_opacity(parent_opacity);
+            self.paint_notch_volume(layer.painter(), rect, colors);
+            if let Some(until) = self.notch_volume_until {
+                ui.ctx()
+                    .request_repaint_after(until.saturating_duration_since(now));
+            }
+            return;
+        }
+        let opacity = fade.opacity(now);
+        let mix = fade.song_mix(now);
+        if hovered {
+            let safe = rect.shrink2(vec2(16.0_f32.min(rect.width() * 0.15), 3.0));
+            if safe.is_positive() {
+                ui.painter().rect_filled(
+                    safe.shrink(1.0),
+                    10.0,
+                    colors.hover.gamma_multiply(parent_opacity),
+                );
+            }
+        }
+        let dominant_track = if mix < 0.5 {
+            fade.outgoing.as_ref().or(fade.track.as_ref())
+        } else {
+            fade.track.as_ref()
+        };
+        // One layer on constrained PCs, even when a track is skipped
+        // during the idle/music morph. No second galley or artwork draw.
+        if self.activity_lightweight() {
+            let mut layer = ui.new_child(UiBuilder::new().max_rect(rect));
+            let alpha = 0.72 + 0.28 * (2.0 * opacity - 1.0).abs();
+            let song_alpha = if fade.outgoing.is_some() {
+                0.72 + 0.28 * (2.0 * mix - 1.0).abs()
+            } else {
+                1.0
+            };
+            layer.set_opacity(parent_opacity * alpha * song_alpha);
+            if let Some(track) = dominant_track.filter(|_| opacity >= 0.5) {
+                self.paint_notch_track(layer.painter(), rect, track, colors);
+            } else {
+                self.paint_notch_idle(layer.painter(), rect, now, colors);
+            }
+            return;
+        }
+        if opacity < 0.999 || fade.track.is_none() {
+            let mut idle = ui.new_child(UiBuilder::new().max_rect(rect));
+            idle.set_opacity(
+                parent_opacity
+                    * if fade.track.is_none() {
+                        1.0
+                    } else {
+                        1.0 - opacity
+                    },
+            );
+            self.paint_notch_idle(idle.painter(), rect, now, colors);
+        }
+        if opacity <= 0.001 {
+            return;
+        }
+
+        // A song swap moves the *paired* artwork and labels a few points
+        // while crossfading. Clip to the compact shape and never animate
+        // its width a second time merely because the song changed.
+        let mut layer = |track: &NotchTrack, alpha: f32, offset: f32| {
+            if alpha <= 0.001 {
+                return;
+            }
+            let mut media = ui.new_child(UiBuilder::new().max_rect(rect));
+            media.set_clip_rect(media.clip_rect().intersect(rect));
+            media.set_opacity(parent_opacity * opacity * alpha);
+            self.paint_notch_track(
+                media.painter(),
+                rect.translate(vec2(0.0, offset)),
+                track,
+                colors,
+            );
+        };
+        if opacity >= 0.999 && mix < 1.0 {
+            if let (Some(old), Some(new)) = (&fade.outgoing, &fade.track) {
+                layer(old, 1.0 - mix, -4.0 * mix);
+                layer(new, mix, 4.0 * (1.0 - mix));
+                return;
+            }
+        }
+        // The idle/music crossfade owns the other layer during a play or
+        // pause transition, keeping the maximum at two drawn layers.
+        if let Some(track) = dominant_track {
+            layer(track, 1.0, 0.0);
+        }
+    }
+
+    /// Snapshot for the expanded media card. Its controls always target
+    /// the current Windows session, never the outgoing visual snapshot.
+    pub(super) fn hub_song_transition(
+        &self,
+        ctx: &Context,
+        now: Instant,
+    ) -> Option<controls::HubSongTransition> {
+        let fade =
+            ctx.data(|d| d.get_temp::<NotchMediaFade>(Id::new("desktopui-notch-media-fade")))?;
+        let media = self.media.as_ref()?;
+        let current = fade.track.as_ref()?;
+        if current.metadata.0 != media.title
+            || current.metadata.1 != media.artist
+            || current.metadata.3 != media.source_id
+            || fade.song_mix(now) >= 1.0
+        {
+            return None;
+        }
+        let outgoing = fade.outgoing.as_ref()?;
+        let title = outgoing
+            .metadata
+            .0
+            .lines()
+            .next()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Now playing");
+        let artist = outgoing
+            .metadata
+            .1
+            .lines()
+            .next()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(outgoing.metadata.2.as_str());
+        Some(controls::HubSongTransition {
+            labels: Arc::new((
+                title.chars().take(128).collect(),
+                artist.chars().take(128).collect(),
+            )),
+            artwork: outgoing.artwork.clone(),
+            progress: fade.song_mix(now),
+            lightweight: self.activity_lightweight(),
+        })
+    }
+
+    /// Separate from the 30-DIP status strip, with a fixed compositor
+    /// envelope and a shape-specific native input region. Both status
+    /// rendering backends use this same notch, so a native TopBar failure
+    /// cannot remove it.
+    fn draw_activity_notch(
+        &mut self,
+        ctx: &Context,
+        mon: Mon,
+        place: RECT,
+        items: &[NativeItem],
+        visible: bool,
+        fade: &NotchMediaFade,
+    ) {
+        let name = mon.identity();
+        let title = format!("DesktopUI Notch {name}");
+        let id = Id::new(("activity-width-v3", &name));
+        let scale = mon.scale();
+        let layout = self.settings.notch_layout();
+        let width = place.right - place.left;
+        let ready_id = Id::new(("notch-ready-v4", &name));
+        let z_id = Id::new(("notch-z-v4", &name));
+        let z_check_id = Id::new(("notch-z-check-v4", &name));
+        let was_ready = ctx.data(|d| d.get_temp::<bool>(ready_id)).unwrap_or(false);
+        ctx.data_mut(|d| d.insert_temp(ready_id, false));
+        let now = Instant::now();
+        let handoff = self
+            .secondary_panel
+            .as_ref()
+            .is_some_and(|p| p.device == name && p.hub_handoff(now));
+        let panel_owns_surface = self.secondary_panel.as_ref().is_some_and(|p| {
+            p.hub && p.device == name && !p.focus && p.reveal_region.is_some() && !handoff
+        });
+        let show = visible && !panel_owns_surface;
+        let Some((outer_left, outer_right)) = activity_bounds(items, width, scale, layout) else {
+            self.notch_backdrops.remove(&name);
+            if let Some(hwnd) = appearance::owned_viewport(&title) {
+                appearance::hide_topbar_popup(hwnd);
+            }
+            ctx.data_mut(|d| {
+                d.remove::<ActivityMotion>(id);
+                d.remove::<NotchFrameSample>(Id::new(("activity-frame-v1", &name)));
+            });
+            return;
+        };
+        let height = (layout.height * scale).round().max(1.0) as i32;
+        let notch_place = RECT {
+            left: place.left + outer_left,
+            right: place.left + outer_right,
+            top: place.top,
+            bottom: (place.top + height).min(mon.full.bottom),
+        };
+        if notch_place.bottom <= notch_place.top {
+            self.notch_backdrops.remove(&name);
+            return;
+        }
+        let max = (outer_right - outer_left) as f32;
+        let mut motion =
+            ctx.data(|d| d.get_temp::<ActivityMotion>(id))
+                .unwrap_or(ActivityMotion::at(
+                    (layout.idle_width * scale).min(max),
+                    now,
+                ));
+        let hovered = show
+            && !handoff
+            && self.cursor_cache.is_some_and(|(x, y)| {
+                (x as f32 - (notch_place.left + notch_place.right) as f32 * 0.5).abs()
+                    <= motion.width(now).min(max) * 0.5
+                    && y >= notch_place.top
+                    && y < notch_place.bottom
+            });
+        let media = self
+            .media
+            .as_ref()
+            .filter(|m| m.playing && self.activity_media_enabled());
+        let charging = self.settings.notch_charging
+            && self.settings.widget_battery
+            && self.power.charging_known
+            && self.power.charging;
+        let timer = self.settings.notch_timer
+            && self.settings.widget_timer
+            && self.topbar_timer_until.is_some();
+        let volume = self.notch_volume_active(now);
+        let target =
+            (layout.width(hovered, media.is_some(), charging || timer || volume) * scale).min(max);
+        motion.retarget(
+            target,
+            now,
+            show && self.activity_animation_enabled(),
+            scale,
+            self.settings.notch_motion_speed(),
+            self.settings.notch_motion,
+        );
+        let interval = self.activity_animation_interval(mon);
+        let moving = show && motion.moving(now);
+        if moving || (show && fade.moving(now)) {
+            ctx.request_repaint_after(interval);
+        }
+        let sample_id = Id::new(("activity-frame-v1", &name));
+        let frame = ctx.data_mut(|d| {
+            let sample = NotchFrameSample::choose(
+                d.get_temp::<NotchFrameSample>(sample_id),
+                now,
+                motion.width(now).min(max),
+                max,
+                scale,
+                moving,
+                interval,
+            );
+            d.insert_temp(id, motion);
+            d.insert_temp(sample_id, sample);
+            sample
+        });
+        let (left, right) = activity_span(outer_right - outer_left, scale, max, frame.width);
+        let ph = notch_place.bottom - notch_place.top;
+        let viewport = ViewportId::from_hash_of(("desktopui-notch", &name));
+        let state_id = Id::new(("notch-window", &name));
+        let placement_id = Id::new(("notch-placement-v5", &name));
+        let foreground_id = Id::new(("notch-foreground-v5", &name));
+        if !show {
+            if !visible {
+                self.notch_backdrops.remove(&name);
+            } else if let Some(backdrop) = self.notch_backdrops.get_mut(&name) {
+                backdrop.hide();
+            }
+            ctx.data_mut(|d| {
+                d.remove::<(isize, Option<isize>)>(z_id);
+                d.remove::<(Instant, isize, RECT)>(placement_id);
+                d.remove::<(Instant, isize, Option<isize>)>(foreground_id);
+            });
+            if let Some(hwnd) = appearance::owned_viewport(&title) {
+                appearance::hide_topbar_popup(hwnd);
+                if panel_owns_surface && visible {
+                    ctx.show_viewport_immediate(
+                        viewport,
+                        viewport_builder(&title, notch_place, scale)
+                            .with_transparent(false)
+                            .with_active(false)
+                            .with_visible(false),
+                        |_, _| {},
+                    );
+                } else {
+                    ctx.data_mut(|d| d.remove::<(isize, i32, i32, i32, u32)>(state_id));
+                }
+            }
+            return;
+        }
+        let native_ready = was_ready
+            && appearance::owned_viewport(&title).is_some_and(|hwnd| {
+                ctx.data(|d| d.get_temp::<(isize, Option<isize>)>(z_id))
+                    .is_some_and(|(h, _)| h == hwnd.0 as isize)
+            });
+        // The winwatch event snapshot prompts an immediate check on an app
+        // switch. Otherwise do the expensive native foreground identification
+        // at most four times a second, rather than on every animation frame.
+        let observed = self.snapshot.foreground;
+        let cached = ctx.data(|d| d.get_temp::<(Instant, isize, Option<isize>)>(foreground_id));
+        let previous = if native_ready
+            && cached.is_some_and(|(at, hwnd, _)| {
+                hwnd == observed && now.saturating_duration_since(at) < Duration::from_millis(250)
+            }) {
+            cached.and_then(|(_, _, hwnd)| hwnd)
+        } else {
+            let foreground = appearance::foreground_window();
+            ctx.data_mut(|d| d.insert_temp(foreground_id, (now, observed, foreground)));
+            foreground
+        };
+        let mut rendered = false;
+        let mut clicked = false;
+        let mut move_media = false;
+        let mut pause_source: Option<String> = None;
+        ctx.show_viewport_immediate(
+            viewport,
+            viewport_builder(&title, notch_place, scale)
+                .with_transparent(false)
+                .with_active(false)
+                .with_visible(show && native_ready),
+            |child, class| {
+                if class == ViewportClass::Embedded || !show {
+                    return;
+                }
+                if child.input(|i| i.viewport().close_requested()) {
+                    child.send_viewport_cmd(ViewportCommand::CancelClose);
+                }
+                let size = child.screen_rect().size() * child.pixels_per_point();
+                if (size.x - (notch_place.right - notch_place.left) as f32).abs() > 3.0
+                    || (size.y - (notch_place.bottom - notch_place.top) as f32).abs() > 3.0
+                {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    return;
+                }
+                CentralPanel::default()
+                    .frame(Frame::none().fill(Color32::BLACK))
+                    .show(child, |ui| {
+                        rendered = true;
+                        let origin = ui.max_rect().min;
+                        let ppp = child.pixels_per_point();
+                        let local = |x: i32, y: i32| origin + vec2(x as f32 / ppp, y as f32 / ppp);
+                        // The verified native region clips the silhouette. Paint
+                        // one quad rather than one egui shape per native band.
+                        let rect = Rect::from_min_max(local(left, 0), local(right, ph));
+                        let colors = NotchPaintColors::new(&self.settings);
+                        ui.painter().rect_filled(rect, 0.0, colors.background);
+                        let fg = colors.foreground;
+                        let quick_pause = !volume
+                            && self.settings.notch_pause_button
+                            && hovered
+                            && fade.opacity(now) >= 0.9
+                            && media.is_some_and(|m| m.can_play_pause)
+                            && rect.width() >= 224.0
+                            && rect.height() >= 28.0;
+                        let mut main = rect;
+                        if quick_pause {
+                            main.max.x -= 42.0;
+                        }
+                        let response = topbar_button(
+                            ui,
+                            main,
+                            Id::new("notch-controls"),
+                            "DesktopUI Activity Hub",
+                            fg,
+                        )
+                        .on_hover_ui(|ui| {
+                            if let Some(track) = media {
+                                ui.strong(&track.title);
+                                if self.settings.notch_artist && !track.artist.is_empty() {
+                                    ui.label(&track.artist);
+                                }
+                            }
+                            ui.label("Open Control Center");
+                        });
+                        clicked = response.clicked();
+                        move_media = response.secondary_clicked() && media.is_some();
+                        self.paint_notch_fade(ui, main, now, hovered, 1.0, fade, colors);
+                        if quick_pause {
+                            let hit = Rect::from_min_max(pos2(main.right(), rect.top()), rect.max);
+                            let current_visible = fade.song_mix(now) >= 0.5
+                                || fade.outgoing.as_ref().is_none_or(|old| {
+                                    media.is_some_and(|m| old.metadata.3 == m.source_id)
+                                });
+                            let response = topbar_button(
+                                ui,
+                                hit,
+                                Id::new("notch-pause"),
+                                "Pause playback",
+                                fg,
+                            )
+                            .on_hover_text(if current_visible {
+                                "Pause track"
+                            } else {
+                                "Switching media session…"
+                            });
+                            let center = pos2(rect.right() - 23.0, rect.center().y);
+                            let side = (rect.height() - 8.0).min(27.0);
+                            let chip = Rect::from_center_size(center, Vec2::splat(side));
+                            ui.painter().rect_filled(chip, 8.0, colors.icon_surface);
+                            for x in [-3.0, 3.0] {
+                                ui.painter().rect_filled(
+                                    Rect::from_center_size(center + vec2(x, 0.0), vec2(3.0, 12.0)),
+                                    1.0,
+                                    fg,
+                                );
+                            }
+                            if current_visible && response.clicked() {
+                                pause_source = media.map(|m| m.source_id.clone());
+                            }
+                        }
+                    });
+            },
+        );
+        if let Some(hwnd) = appearance::owned_viewport(&title) {
+            if !show {
+                self.notch_backdrops.remove(&name);
+                appearance::hide_topbar_popup(hwnd);
+                return;
+            }
+            let old = ctx.data(|d| d.get_temp::<(isize, i32, i32, i32, u32)>(state_id));
+            let fresh = old.is_none_or(|(h, _, _, _, _)| h != hwnd.0 as isize);
+            if fresh {
+                appearance::style_window(hwnd);
+                if let Some(previous) = previous {
+                    appearance::restore_foreground(hwnd, previous);
+                }
+            }
+            // Apply opacity only for a new setting/window and occasionally
+            // verify the compositor has not lost it. Text also fades in this
+            // native renderer; the minimum opacity keeps it visible.
+            let wanted_alpha = notch_opacity_alpha(self.settings.notch_opacity);
+            let opacity_id = Id::new(("notch-opacity-v1", &name));
+            let cached_alpha = ctx.data(|d| d.get_temp::<(isize, u8, Instant, bool)>(opacity_id));
+            let alpha_ok = if !fresh
+                && cached_alpha.is_some_and(|(h, alpha, at, _)| {
+                    h == hwnd.0 as isize
+                        && alpha == wanted_alpha
+                        && now.saturating_duration_since(at) < Duration::from_millis(750)
+                }) {
+                cached_alpha.is_some_and(|(_, _, _, ok)| ok)
+            } else {
+                let ok = appearance::ensure_notch_opacity(hwnd, wanted_alpha);
+                ctx.data_mut(|d| {
+                    d.insert_temp(opacity_id, (hwnd.0 as isize, wanted_alpha, now, ok))
+                });
+                ok
+            };
+            let signature = (hwnd.0 as isize, left, right, ph, scale.to_bits());
+            let changed = old != Some(signature);
+            let region_ready = !changed
+                || (rendered
+                    && appearance::set_topbar_hit_regions(
+                        hwnd,
+                        &notch_regions((left, 0, right, ph), scale),
+                    ));
+            let placed = ctx
+                .data(|d| d.get_temp::<(Instant, isize, RECT)>(placement_id))
+                .is_some_and(|(at, h, place)| {
+                    h == hwnd.0 as isize
+                        && place == notch_place
+                        && now.saturating_duration_since(at) < Duration::from_millis(250)
+                });
+            let placement_ready = if region_ready && rendered {
+                if !fresh && native_ready && placed {
+                    true
+                } else {
+                    let ready = appearance::prepare_topbar_popup(hwnd, notch_place, true);
+                    if ready {
+                        ctx.data_mut(|d| {
+                            d.insert_temp(placement_id, (now, hwnd.0 as isize, notch_place))
+                        });
+                    }
+                    ready
+                }
+            } else {
+                false
+            };
+            if placement_ready {
+                // Restore the topmost z-order after foreground switches and
+                // fullscreen/Control Center handoffs. Never activate the
+                // notch or fight another window on every animation tick.
+                let z = (hwnd.0 as isize, previous);
+                let last_z = ctx.data(|d| d.get_temp::<(isize, Option<isize>)>(z_id));
+                let reassert = fresh || !was_ready || last_z != Some(z);
+                let covered = !reassert
+                    && previous.is_some_and(|foreground| {
+                        let due = ctx.data_mut(|d| {
+                            if d.get_temp::<Instant>(z_check_id).is_some_and(|last| {
+                                now.saturating_duration_since(last) < Duration::from_millis(500)
+                            }) {
+                                false
+                            } else {
+                                d.insert_temp(z_check_id, now);
+                                true
+                            }
+                        });
+                        due && appearance::foreground_covers_notch(
+                            hwnd,
+                            foreground,
+                            notch_place.left + (notch_place.right - notch_place.left) / 2,
+                            notch_place.top + (notch_place.bottom - notch_place.top) / 3,
+                        )
+                    });
+                if reassert || covered {
+                    appearance::keep_topmost(hwnd);
+                    ctx.data_mut(|d| d.insert_temp(z_id, z));
+                }
+                ctx.data_mut(|d| d.insert_temp(ready_id, true));
+                // A separate static native backdrop is optional. It is never
+                // repositioned per animation frame and never accepts input.
+                let blur = alpha_ok
+                    && wanted_alpha < 255
+                    && self.activity_blur_allowed(self.settings.notch_blur);
+                let settled = !moving
+                    && now.saturating_duration_since(motion.started + motion.duration)
+                        >= Duration::from_millis(140);
+                if blur && settled && !handoff {
+                    let light = readable_rgb(self.settings.notch_background_rgb())[0] < 128;
+                    self.notch_backdrops.entry(name.clone()).or_default().sync(
+                        hwnd,
+                        notch_place,
+                        (left, 0, right, ph),
+                        scale,
+                        light,
+                    );
+                } else if !blur {
+                    self.notch_backdrops.remove(&name);
+                } else {
+                    if let Some(backdrop) = self.notch_backdrops.get_mut(&name) {
+                        backdrop.hide();
+                    }
+                    if !moving && !handoff {
+                        ctx.request_repaint_after(Duration::from_millis(140));
+                    }
+                }
+                if !was_ready {
+                    ctx.request_repaint();
+                }
+                if changed {
+                    ctx.data_mut(|d| d.insert_temp(state_id, signature));
+                    appearance::refresh_topbar(hwnd);
+                    if !motion.moving(now) {
+                        ctx.request_repaint_of(viewport);
+                    }
+                }
+            } else {
+                ctx.data_mut(|d| d.remove::<(Instant, isize, RECT)>(placement_id));
+                self.notch_backdrops.remove(&name);
+                appearance::hide_topbar_popup(hwnd);
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+        } else if show {
+            self.notch_backdrops.remove(&name);
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        // Ignore input from a viewport whose native position/region could
+        // not be verified. Pause targets only the session shown by Windows.
+        if !self.notch_surface_ready(ctx, mon) {
+            return;
+        }
+        if let Some(source_id) = pause_source {
+            if self
+                .media
+                .as_ref()
+                .is_some_and(|m| m.source_id == source_id && m.playing && m.can_play_pause)
+                && self
+                    .media_tx
+                    .send(platform::media::Command {
+                        source_id,
+                        action: platform::media::Action::Pause,
+                    })
+                    .is_err()
+            {
+                self.notify("Media controls unavailable. Open Control Center to retry.".into());
+            }
+        } else if clicked {
+            self.handle_topbar_action(ctx, mon, place, items, HUB_ACTION);
+            ctx.request_repaint();
+        } else if move_media {
+            self.change_media_location(ctx, false);
+        }
+    }
+
+    fn activity_fullscreen(&self, mon: Mon) -> bool {
+        notch_fullscreen_cover(self.foreground_cache, self.foreground_borderless, mon.full)
+    }
+
+    fn activity_notch_visible(&self, mon: Mon) -> bool {
+        !self.safe_mode
+            && !self.presentation
+            && self.settings.top_bar_enabled
+            && !self.startup_restore_pending
+            && !self.replacement_pending
+            && mon.full.right > mon.full.left
+            && mon.full.bottom > mon.full.top
+            && !self.activity_fullscreen(mon)
     }
 
     pub(super) fn top_bar_visible(&self, mon: Mon) -> bool {
@@ -1179,6 +2709,32 @@ impl DockApp {
                 ));
             }
         }
+        // Dropped monitors and disabled TopBar must never leave a native
+        // backdrop window behind an unsubmitted viewport.
+        self.notch_backdrops
+            .retain(|name, _| displays.iter().any(|mon| mon.identity() == *name));
+        let fade_now = Instant::now();
+        let fade_id = Id::new("desktopui-notch-media-fade");
+        let mut fade = ctx
+            .data(|d| d.get_temp::<NotchMediaFade>(fade_id))
+            .unwrap_or_else(|| NotchMediaFade::new(fade_now));
+        let live = if displays.is_empty() {
+            None
+        } else {
+            self.live_notch_track(fade.track.as_ref())
+        };
+        // An explicit widget disable or resource constraint clears the
+        // snapshot immediately. A real stop/pause retains it only to fade.
+        fade.update(
+            live,
+            fade_now,
+            !displays.is_empty()
+                && self.activity_media_enabled()
+                && self.activity_animation_enabled(),
+            self.settings.notch_motion_speed(),
+            self.settings.notch_motion,
+        );
+        ctx.data_mut(|d| d.insert_temp(fade_id, fade.clone()));
         // Reserve continuously on all enabled monitors. This is independent
         // of the selected renderer, popup focus and momentary bar visibility.
         let reservations: Vec<_> = displays
@@ -1233,22 +2789,30 @@ impl DockApp {
         }
         if self.secondary_panel.as_ref().is_some_and(|panel| {
             panel.topbar
-                && !displays
-                    .iter()
-                    .any(|mon| mon.identity() == panel.device && self.top_bar_visible(*mon))
+                && !displays.iter().any(|mon| {
+                    mon.identity() == panel.device
+                        && if panel.hub {
+                            self.activity_notch_visible(*mon)
+                        } else {
+                            self.top_bar_visible(*mon)
+                        }
+                })
         }) {
             self.secondary_panel = None;
         }
         if !self.settings.top_bar_native_beta {
             for mon in &self.monitors {
                 let id = Id::new(("topbar-native-failed", mon.identity()));
-                ctx.data_mut(|d| d.insert_temp(id, false));
+                ctx.data_mut(|d| d.remove::<(std::time::Instant, u32)>(id));
             }
         }
         unsafe {
             cd_bar_begin();
         }
         for mon in displays {
+            let place = bar_bounds(mon);
+            let (items, battery) = self.topbar_items(mon, place);
+            let notch_visible = self.activity_notch_visible(mon);
             let primary = self
                 .monitors
                 .get(self.settings.monitor)
@@ -1261,6 +2825,7 @@ impl DockApp {
                     .as_ref()
                     .is_some_and(|p| p.device == mon.identity())
             {
+                self.draw_activity_notch(ctx, mon, place, &items, notch_visible, &fade);
                 continue;
             }
             let desired = self.top_bar_visible(mon);
@@ -1281,65 +2846,70 @@ impl DockApp {
                 shown
             });
             let failed_id = Id::new(("topbar-native-failed", mon.identity()));
-            if self.settings.top_bar_native_beta
-                && !ctx.data_mut(|d| d.get_temp::<bool>(failed_id).unwrap_or(false))
-            {
-                if self.draw_native_top_bar(ctx, mon, visible) {
-                    // An unsubmitted compatibility viewport is retired by eframe.
-                    // Never send commands to a viewport that may no longer exist.
-                    continue;
+            let failure = ctx.data(|d| d.get_temp::<(std::time::Instant, u32)>(failed_id));
+            let mut native_ok = false;
+            if self.settings.top_bar_native_beta {
+                let retry = failure.is_none_or(|(at, _)| now >= at);
+                if retry {
+                    native_ok = self.draw_native_top_bar(ctx, mon, visible, &items);
+                    if native_ok {
+                        ctx.data_mut(|d| d.remove::<(std::time::Instant, u32)>(failed_id));
+                    } else {
+                        let attempts = failure.map_or(0, |(_, n)| n).saturating_add(1);
+                        let delay = Duration::from_secs(30 * (1u64 << attempts.min(4)));
+                        ctx.data_mut(|d| d.insert_temp(failed_id, (now + delay, attempts)));
+                        ctx.request_repaint_after(delay);
+                    }
+                } else if let Some((at, _)) = failure {
+                    ctx.request_repaint_after(at.saturating_duration_since(now));
                 }
-                // Avoid recreating both window types repeatedly if a GPU/driver
-                // cannot keep a native bar alive. Toggling beta off resets this.
-                ctx.data_mut(|d| d.insert_temp(failed_id, true));
             }
-            self.draw_top_bar(ctx, mon, visible);
+            if !native_ok {
+                self.draw_top_bar(ctx, mon, visible, &items, battery);
+            }
+            self.draw_activity_notch(ctx, mon, place, &items, notch_visible, &fade);
+        }
+        if !self.gaming_active
+            && !self.activity.user_idle
+            && self.cursor_cache.is_some_and(|(x, y)| {
+                self.monitors.iter().any(|mon| {
+                    let bounds = bar_bounds(*mon);
+                    x >= bounds.left
+                        && x < bounds.right
+                        && y >= bounds.top
+                        && y < bounds.top
+                            + (self.settings.notch_layout().height * mon.scale()).round() as i32
+                            + 6
+                })
+            })
+        {
+            ctx.request_repaint_after(Duration::from_millis(40));
         }
         if unsafe { cd_bar_end() } != 0 {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
-    fn draw_native_top_bar(&mut self, ctx: &Context, mon: Mon, visible: bool) -> bool {
+    fn draw_native_top_bar(
+        &mut self,
+        ctx: &Context,
+        mon: Mon,
+        visible: bool,
+        items: &[NativeItem],
+    ) -> bool {
         let place = bar_bounds(mon);
         let w = place.right - place.left;
         let h = place.bottom - place.top;
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || !items.iter().any(|item| item.action == 1) {
             return false;
         }
         let monitor = mon.handle.0 as isize;
-        let (items, _) = self.topbar_items(place, true);
         let submit = |slot: i32| -> i32 {
-            let Some((left, width, local)) = native_cluster(&items, slot) else {
+            let Some((left, width, local)) = native_cluster(items, slot) else {
                 return if slot == 1 { -1 } else { 0 };
             };
-            let artwork = if visible
-                && slot == 2
-                && local
-                    .iter()
-                    .any(|i| i.action == MEDIA_OPEN && i.battery_flags & MEDIA_DETAILS != 0)
-            {
-                self.media
-                    .as_ref()
-                    .and_then(|m| m.artwork.as_deref())
-                    .filter(|a| {
-                        let [w, h] = a.size;
-                        w > 0 && h > 0 && w <= 256 && h <= 256 && a.rgba.len() == w * h * 4
-                    })
-            } else {
-                None
-            };
-            let (rgba, bytes, aw, ah) = artwork.map_or((std::ptr::null(), 0, 0, 0), |a| {
-                (
-                    a.rgba.as_ptr(),
-                    a.rgba.len(),
-                    a.size[0] as i32,
-                    a.size[1] as i32,
-                )
-            });
-            // SAFETY: local items and the Arc-backed artwork stay alive for
-            // this synchronous call. The native renderer copies changed pixels
-            // into its own bounded cache and never retains Rust pointers.
+            // SAFETY: local items live throughout this synchronous call.
+            // The separate notch owns media artwork, not the status renderer.
             unsafe {
                 cd_bar_update(
                     monitor,
@@ -1351,17 +2921,16 @@ impl DockApp {
                     if visible { 1 } else { 0 },
                     local.as_ptr(),
                     local.len() as i32,
-                    rgba,
-                    bytes,
-                    aw,
-                    ah,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
                 )
             }
         };
         let right = submit(1);
         let left = if right >= 0 { submit(0) } else { -1 };
-        let center = if left >= 0 { submit(2) } else { -1 };
-        if right < 0 || left < 0 || center < 0 {
+        if right < 0 || left < 0 {
             unsafe {
                 cd_bar_abort_monitor(monitor);
             }
@@ -1369,17 +2938,23 @@ impl DockApp {
                 monitor,
                 right,
                 left,
-                center,
                 "Native TopBar failed; using compatibility renderer"
             );
             return false;
         }
-        if visible && right == 0 && left == 0 && center == 0 {
-            offer_item_tooltips(0, monitor, place, &items, self.media.as_ref());
+        if visible
+            && right == 0
+            && left == 0
+            && !self
+                .secondary_panel
+                .as_ref()
+                .is_some_and(|p| p.hub && p.device == mon.identity())
+        {
+            offer_item_tooltips(0, monitor, place, items, self.media.as_ref());
         }
-        for result in [right, left, center] {
+        for result in [right, left] {
             if result > 0 {
-                self.handle_topbar_action(ctx, mon, place, &items, result);
+                self.handle_topbar_action(ctx, mon, place, items, result);
             }
         }
         true
@@ -1393,12 +2968,78 @@ impl DockApp {
         items: &[NativeItem],
         result: i32,
     ) {
-        if result == BATTERY_ACTION {
+        if matches!(result, HUB_ACTION | MEDIA_OPEN | TIMER_ACTION | 1) {
+            if !self.activity_notch_visible(mon) {
+                return;
+            }
+            let name = mon.identity();
+            if let Some(panel) = self
+                .secondary_panel
+                .as_mut()
+                .filter(|p| p.hub && p.device == name)
+            {
+                panel.closing = !panel.closing;
+            } else {
+                if self.quick_open {
+                    self.close_panel();
+                }
+                let mid = place.left + (place.right - place.left) / 2;
+                let available = activity_bounds(
+                    items,
+                    place.right - place.left,
+                    mon.scale(),
+                    self.settings.notch_layout(),
+                )
+                .map_or((place.right - place.left).max(1), |(l, r)| r - l);
+                let width = self.current_notch_width(ctx, mon).min(available);
+                self.start_secondary_panel(
+                    name,
+                    Page::Quick,
+                    RECT {
+                        left: mid - width / 2,
+                        right: mid - width / 2 + width,
+                        top: place.top,
+                        bottom: (place.top
+                            + (self.settings.notch_layout().height * mon.scale()).round() as i32)
+                            .min(mon.full.bottom),
+                    },
+                    DockEdge::Top,
+                );
+                if let Some(panel) = &mut self.secondary_panel {
+                    panel.topbar = true;
+                    panel.hub = true;
+                }
+            }
+        } else if result == 17 {
+            self.control(Control::OpenCalendar, ctx);
+        } else if result == 18 {
+            self.control(Control::OpenWindowsWidgets, ctx);
+        } else if result == 2 {
+            // Open the palette on the monitor whose search button was clicked.
+            let scale = mon.scale();
+            let available = [
+                (mon.work.right - mon.work.left) as f32 / scale,
+                (mon.work.bottom - mon.work.top) as f32 / scale,
+            ];
+            let size = [
+                (available[0] - 24.0).clamp(320.0, 680.0),
+                (available[1] - 88.0).clamp(260.0, 470.0),
+            ];
+            let pos = [
+                mon.work.left as f32 / scale + ((available[0] - size[0]) / 2.0).max(0.0),
+                mon.work.top as f32 / scale + (available[1] - size[1]).clamp(0.0, 72.0),
+            ];
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::new("universal-search-position"), pos);
+                d.insert_temp(Id::new("universal-search-size"), size);
+                d.insert_temp(Id::new("universal-search-open"), true);
+            });
+            self.refresh_launcher();
+            ctx.request_repaint();
+        } else if result == BATTERY_ACTION {
             self.change_topbar_battery_percentage(ctx, BatteryClick::Placement);
         } else if result == BATTERY_RIGHT_CLICK {
             self.change_topbar_battery_percentage(ctx, BatteryClick::Visibility);
-        } else if result == MEDIA_OPEN {
-            self.open_media_source(ctx, MediaOpenOrigin::Topbar);
         } else if result == MEDIA_RETURN {
             self.pending_media_open = None;
             self.change_media_location(ctx, false);
@@ -1419,7 +3060,6 @@ impl DockApp {
                 ctx,
             );
         } else if let Some(page) = match result {
-            1 => Some(Page::Quick),
             2 => Some(Page::Launcher),
             3 | 8 => Some(Page::Wifi),
             _ => None,
@@ -1455,13 +3095,19 @@ impl DockApp {
         ctx.request_repaint();
     }
 
-    fn draw_top_bar(&mut self, ctx: &Context, mon: Mon, visible: bool) {
+    fn draw_top_bar(
+        &mut self,
+        ctx: &Context,
+        mon: Mon,
+        visible: bool,
+        items: &[NativeItem],
+        battery: BatteryDisplay,
+    ) {
         let name = mon.identity();
         let title = format!("DesktopUI TopBar {name}");
         let place = bar_bounds(mon);
         let scale = mon.scale();
         let mut clicked = 0;
-        let (items, battery) = self.topbar_items(place, false);
         let mut hit_regions = Vec::new();
         let mut rendered = false;
         let mut pointer_down = false;
@@ -1493,7 +3139,7 @@ impl DockApp {
                         let shadow = Color32::from_rgb(18, 18, 18);
                         let p = ui.painter();
                         let ppp = child.pixels_per_point();
-                        for item in &items {
+                        for item in items {
                             let r = Rect::from_min_max(
                                 rect.min + vec2(item.left as f32 / ppp, 0.0),
                                 rect.min + vec2(item.right as f32 / ppp, rect.height()),
@@ -1519,7 +3165,7 @@ impl DockApp {
                                 if response.secondary_clicked() && item.action == BATTERY_ACTION {
                                     clicked = BATTERY_RIGHT_CLICK;
                                 } else if response.secondary_clicked()
-                                    && item_slot(item.action) == 2
+                                    && matches!(item.action, MEDIA_OPEN..=MEDIA_PAUSE)
                                 {
                                     clicked = MEDIA_RETURN;
                                 } else if response.clicked() {
@@ -1538,7 +3184,7 @@ impl DockApp {
                                         shadow,
                                     );
                                 }
-                                0 | 5 | MEDIA_OPEN => {
+                                0 | 5 | 16 | MEDIA_OPEN | TIMER_ACTION | HUB_ACTION => {
                                     let text = decode_label(&item.text);
                                     let clipped = p.with_clip_rect(r.shrink(1.0));
                                     outlined_text(
@@ -1550,6 +3196,41 @@ impl DockApp {
                                         fg,
                                         shadow,
                                     );
+                                }
+                                17 => {
+                                    let icon = Rect::from_center_size(c, vec2(21.0, 23.0));
+                                    p.rect_stroke(icon, 4.0, Stroke::new(2.0_f32, shadow));
+                                    p.rect_stroke(icon, 4.0, Stroke::new(1.0_f32, fg));
+                                    p.line_segment(
+                                        [
+                                            icon.left_top() + vec2(1.0, 6.0),
+                                            icon.right_top() + vec2(-1.0, 6.0),
+                                        ],
+                                        Stroke::new(1.0_f32, fg),
+                                    );
+                                    outlined_text(
+                                        p,
+                                        c + vec2(0.0, 3.0),
+                                        Align2::CENTER_CENTER,
+                                        &decode_label(&item.text),
+                                        11.0,
+                                        fg,
+                                        shadow,
+                                    );
+                                }
+                                18 => {
+                                    for x in [-5.0, 5.0] {
+                                        for y in [-5.0, 5.0] {
+                                            p.rect_filled(
+                                                Rect::from_center_size(
+                                                    c + vec2(x, y),
+                                                    vec2(8.0, 8.0),
+                                                ),
+                                                2.0,
+                                                fg,
+                                            );
+                                        }
+                                    }
                                 }
                                 BATTERY_ACTION => paint_battery(p, r, &battery, fg, shadow),
                                 3 | 8 => {
@@ -1689,12 +3370,19 @@ impl DockApp {
             }
             if visible && appearance::topbar_color_key_active(hwnd) {
                 appearance::show_topbar_without_activation(hwnd);
-                if rendered && !pointer_down && clicked == 0 {
+                if rendered
+                    && !pointer_down
+                    && clicked == 0
+                    && !self
+                        .secondary_panel
+                        .as_ref()
+                        .is_some_and(|p| p.hub && p.device == name)
+                {
                     offer_item_tooltips(
                         hwnd.0 as isize,
                         mon.handle.0 as isize,
                         place,
-                        &items,
+                        items,
                         self.media.as_ref(),
                     );
                 }
@@ -1733,7 +3421,7 @@ impl DockApp {
             }
         }
         if clicked > 0 {
-            self.handle_topbar_action(ctx, mon, place, &items, clicked);
+            self.handle_topbar_action(ctx, mon, place, items, clicked);
             repaint_child = true;
         }
         if repaint_child {
@@ -1837,13 +3525,451 @@ mod tests {
                 assert!(local.iter().any(|i| i.action == BATTERY_ACTION));
                 assert!(local.iter().any(|i| i.action == 2));
                 assert!(local.iter().any(|i| i.action == 3));
-                assert!(local.iter().any(|i| i.action == 4));
+                assert!(!local.iter().any(|i| matches!(i.action, 4 | 7)));
                 if width >= 1920 {
-                    assert_eq!(local.len(), 6);
+                    assert_eq!(local.len(), 7);
                     let (file_offset, file_length, file_items) = native_cluster(&items, 0).unwrap();
                     assert!(file_offset + file_length <= offset);
                     assert_eq!(file_items[0].action, 5);
                     assert_eq!(file_items[0].left, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notch_hides_only_on_the_covered_fullscreen_monitor() {
+        let full = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let other = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let normal = RECT {
+            left: -1910,
+            top: 30,
+            right: -10,
+            bottom: 1040,
+        };
+        assert!(!notch_fullscreen_cover(None, false, full));
+        assert!(!notch_fullscreen_cover(Some((normal, false)), false, full));
+        assert!(!notch_fullscreen_cover(Some((full, true)), false, full));
+        assert!(notch_fullscreen_cover(Some((full, false)), false, full));
+        assert!(notch_fullscreen_cover(Some((full, true)), true, full));
+        assert!(!notch_fullscreen_cover(Some((full, true)), true, other));
+    }
+
+    #[test]
+    fn notch_profile_is_flush_centered_deep_and_bounded() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            for dip_width in [
+                64.0,
+                Settings::default().notch_layout().idle_width,
+                344.0,
+                Settings::default().notch_layout().envelope(),
+                448.0,
+            ] {
+                for dip_height in [Settings::default().notch_layout().height, 540.0] {
+                    let w = (dip_width * scale).round() as i32;
+                    let h = (dip_height * scale).round() as i32;
+                    let regions = notch_regions((7, 0, 7 + w, h), scale);
+                    assert!(regions.len() > 2);
+                    assert_eq!(regions.first().unwrap().bounds.1, 0);
+                    assert_eq!(regions.last().unwrap().bounds.3, h);
+                    assert_eq!(regions.first().unwrap().bounds.0, 7);
+                    assert!(regions.last().unwrap().bounds.0 > 7);
+                    let mut row = 0;
+                    for r in regions {
+                        let (l, t, z, b) = r.bounds;
+                        assert_eq!(t, row);
+                        assert!(l >= 7 && z <= 7 + w && l < z && b > t);
+                        assert_eq!(l + z, 14 + w);
+                        row = b;
+                    }
+                    assert_eq!(row, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_status_groups_leave_a_notch_gap() {
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            for width in [768, 1024, 1366, 1920, 3840] {
+                let mut items = vec![
+                    NativeItem::new(5, 0, width / 3, "File"),
+                    NativeItem::new(1, width / 3, 2 * width / 3, ""),
+                    NativeItem::new(2, 2 * width / 3, width, ""),
+                ];
+                reserve_notch_space(&mut items, width, scale, Settings::default().notch_layout());
+                let (l, r) =
+                    activity_bounds(&items, width, scale, Settings::default().notch_layout())
+                        .unwrap();
+                assert!(
+                    r - l >= (Settings::default().notch_layout().idle_width * scale).round() as i32
+                );
+                assert!(items.iter().all(|i| i.right <= l || i.left >= r));
+            }
+        }
+    }
+
+    #[test]
+    fn customised_notch_fits_available_display_and_motion_speed_is_bounded() {
+        let settings = Settings {
+            notch_idle_width: 280,
+            notch_height: 64,
+            notch_music_expansion: 168,
+            notch_hover_expand: true,
+            ..Settings::default()
+        };
+        let layout = settings.notch_layout();
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            for width in [480, 768, 1024, 1920, 3840] {
+                let mut items = vec![
+                    NativeItem::new(5, 0, width / 3, "File"),
+                    NativeItem::new(1, width / 3, 2 * width / 3, ""),
+                    NativeItem::new(2, 2 * width / 3, width, ""),
+                ];
+                reserve_notch_space(&mut items, width, scale, layout);
+                let (l, r) = activity_bounds(&items, width, scale, layout).unwrap();
+                let actual = activity_span(width, scale, (r - l) as f32, layout.envelope() * scale);
+                assert!(actual.0 >= l && actual.1 <= r && actual.1 > actual.0);
+                assert!(items
+                    .iter()
+                    .all(|i| i.right <= actual.0 || i.left >= actual.1));
+            }
+        }
+        let now = Instant::now();
+        let mut fast = ActivityMotion::at(196.0, now);
+        let mut slow = fast;
+        fast.retarget(344.0, now, true, 1.0, 1.5, NotchMotion::Adaptive);
+        slow.retarget(344.0, now, true, 1.0, 0.5, NotchMotion::Adaptive);
+        assert!(fast.duration < ACTIVITY_EXPAND && slow.duration > ACTIVITY_EXPAND);
+        assert_eq!(fast.width(now + fast.duration), 344.0);
+        assert_eq!(slow.width(now + slow.duration), 344.0);
+    }
+
+    #[test]
+    fn native_shape_sampling_respects_budget_and_final_geometry() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(33);
+        let a = NotchFrameSample::choose(None, now, 196.0, 380.0, 1.0, true, interval);
+        let b = NotchFrameSample::choose(
+            Some(a),
+            now + Duration::from_millis(8),
+            200.0,
+            380.0,
+            1.0,
+            true,
+            interval,
+        );
+        assert_eq!(a.width, b.width);
+        let final_frame = NotchFrameSample::choose(
+            Some(b),
+            now + Duration::from_millis(16),
+            344.0,
+            380.0,
+            1.0,
+            false,
+            interval,
+        );
+        assert_eq!(final_frame.width, 344.0);
+        let dpi_change = NotchFrameSample::choose(
+            Some(a),
+            now + Duration::from_millis(8),
+            392.0,
+            760.0,
+            2.0,
+            true,
+            interval,
+        );
+        assert_eq!(dpi_change.width, 392.0);
+    }
+
+    #[test]
+    fn music_reveal_is_monotonic_and_retargeting_preserves_width() {
+        let start = Instant::now();
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            let idle = Settings::default().notch_layout().idle_width * scale;
+            let music = 344.0 * scale;
+            let mut motion = ActivityMotion::at(idle, start);
+            motion.retarget(music, start, true, scale, 1.0, NotchMotion::Adaptive);
+            assert_eq!(motion.duration, ACTIVITY_EXPAND);
+            let mut previous = idle;
+            for millis in (0..=390).step_by(10) {
+                let at = start + Duration::from_millis(millis);
+                let current = motion.width(at);
+                assert!(current >= previous && current <= music);
+                previous = current;
+                // New song information must not restart the width change.
+                motion.retarget(music, at, true, scale, 1.0, NotchMotion::Adaptive);
+            }
+            let settled = start + ACTIVITY_EXPAND;
+            assert_eq!(motion.width(settled), music);
+            assert!(!motion.moving(settled));
+            motion.retarget(idle, settled, true, scale, 1.0, NotchMotion::Adaptive);
+            assert_eq!(motion.duration, ACTIVITY_COLLAPSE);
+            let halfway = settled + Duration::from_millis(170);
+            let width = motion.width(halfway);
+            motion.retarget(
+                Settings::default().notch_layout().envelope() * scale,
+                halfway,
+                true,
+                scale,
+                1.0,
+                NotchMotion::Adaptive,
+            );
+            assert_eq!(motion.width(halfway), width);
+            motion.retarget(idle, halfway, false, scale, 1.0, NotchMotion::Adaptive);
+            assert_eq!(motion.width(halfway), idle);
+            assert!(!motion.moving(halfway));
+        }
+    }
+
+    #[test]
+    fn song_swaps_crossfade_without_restarting_on_metadata_refresh() {
+        let start = Instant::now();
+        let track = |title: &str| NotchTrack {
+            artwork: None,
+            metadata: Arc::new((title.into(), "Artist".into(), "Player".into(), "app".into())),
+            labels: Arc::new((title.into(), "Artist".into())),
+        };
+        let mut fade = NotchMediaFade::new(start);
+        fade.update(
+            Some(track("First")),
+            start,
+            false,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        let switch = start + Duration::from_secs(1);
+        fade.update(
+            Some(track("Second")),
+            switch,
+            true,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        assert_eq!(fade.song_mix(switch), 0.0);
+        assert_eq!(fade.outgoing.as_ref().unwrap().metadata.0, "First");
+        let early = switch + Duration::from_millis(60);
+        let mix = fade.song_mix(early);
+        fade.update(
+            Some(track("Second")),
+            early,
+            true,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        assert_eq!(fade.song_mix(early), mix);
+        fade.update(
+            Some(track("Third")),
+            early,
+            true,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        assert_eq!(fade.outgoing.as_ref().unwrap().metadata.0, "First");
+        let settled = early + Duration::from_millis(300);
+        fade.update(
+            Some(track("Third")),
+            settled,
+            true,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        assert_eq!(fade.song_mix(settled), 1.0);
+        assert!(fade.outgoing.is_none());
+        assert!(!fade.moving(settled));
+        fade.update(
+            Some(track("Fourth")),
+            settled,
+            false,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        assert!(fade.outgoing.is_none());
+        assert_eq!(fade.track.as_ref().unwrap().metadata.0, "Fourth");
+    }
+
+    #[test]
+    fn music_metadata_fade_keeps_track_only_until_stop_settles() {
+        let start = Instant::now();
+        let track = |title: &str| NotchTrack {
+            artwork: None,
+            metadata: Arc::new((
+                title.into(),
+                "Actual artist".into(),
+                String::new(),
+                String::new(),
+            )),
+            labels: Arc::new((title.into(), "Actual artist".into())),
+        };
+        let mut fade = NotchMediaFade::new(start);
+        fade.update(
+            Some(track("First")),
+            start,
+            true,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        assert_eq!(fade.opacity(start), 0.0);
+        let mid = start + Duration::from_millis(115);
+        let partial = fade.opacity(mid);
+        assert!(partial > 0.0 && partial < 1.0);
+        fade.update(None, mid, true, 1.0, NotchMotion::Adaptive);
+        assert_eq!(fade.opacity(mid), partial);
+        assert_eq!(fade.track.as_ref().unwrap().labels.0.as_str(), "First");
+        let reverse = mid + Duration::from_millis(90);
+        let alpha = fade.opacity(reverse);
+        fade.update(
+            Some(track("Second")),
+            reverse,
+            true,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        assert_eq!(fade.opacity(reverse), alpha);
+        assert_eq!(fade.track.as_ref().unwrap().labels.0.as_str(), "Second");
+        let playing = reverse + Duration::from_millis(270);
+        assert_eq!(fade.opacity(playing), 1.0);
+        fade.update(None, playing, true, 1.0, NotchMotion::Adaptive);
+        let stopped = playing + Duration::from_millis(250);
+        fade.update(None, stopped, true, 1.0, NotchMotion::Adaptive);
+        assert_eq!(fade.opacity(stopped), 0.0);
+        assert!(fade.track.is_none());
+        assert!(!fade.moving(stopped));
+        fade.update(
+            Some(track("Third")),
+            stopped,
+            false,
+            1.0,
+            NotchMotion::Adaptive,
+        );
+        assert_eq!(fade.opacity(stopped), 1.0);
+        fade.update(None, stopped, false, 1.0, NotchMotion::Adaptive);
+        assert!(fade.track.is_none());
+    }
+
+    #[test]
+    fn optimized_notch_bands_match_row_by_row_geometry() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            for width in [1, 3, 80, 196, 380, 1344] {
+                for height in [1, 2, 17, 38, 150, 540, 1620] {
+                    let rows = notch_regions((7, 0, 7 + width, height), scale);
+                    let shoulder = (12.0 * scale)
+                        .min(width as f32 / 6.0)
+                        .min(height as f32 / 3.0);
+                    let radius = (18.0 * scale)
+                        .min(width as f32 / 5.0)
+                        .min(height as f32 / 3.0);
+                    for row in 0..height {
+                        let y = row as f32 + 0.5;
+                        let f = (y / shoulder.max(1.0)).clamp(0.0, 1.0);
+                        let side = shoulder * f * f * (3.0 - 2.0 * f);
+                        let dy = (y - (height as f32 - radius)).max(0.0).min(radius);
+                        let bottom = radius - (radius * radius - dy * dy).max(0.0).sqrt();
+                        let inset = ((side + bottom).round() as i32).min((width - 1) / 2);
+                        let band = rows
+                            .iter()
+                            .find(|r| r.bounds.1 <= row && row < r.bounds.3)
+                            .unwrap();
+                        assert_eq!(
+                            (band.bounds.0, band.bounds.2),
+                            (7 + inset, 7 + width - inset)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn actual_track_and_cover_layout_present_from_first_reveal_frame() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let width = (64.0_f32 * scale).round() as i32;
+            let item = activity_media_item((0, width), scale, "Actual track", "Actual artist");
+            assert_eq!(item.action, MEDIA_OPEN);
+            assert_ne!(item.battery_flags & MEDIA_DETAILS, 0);
+            assert_eq!(decode_label(&item.text), "Actual track");
+            assert_eq!(decode_label(&item.artist), "Actual artist");
+        }
+    }
+
+    #[test]
+    fn live_activity_width_is_centered_and_bounded_during_spring_overshoot() {
+        let layout = Settings::default().notch_layout();
+        assert!(layout.width(true, false, false) > layout.width(false, false, false));
+        assert!(layout.width(false, true, false) > layout.width(false, false, true));
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            for width in [480, 768, 1280, 1920, 3840] {
+                let items = vec![
+                    NativeItem::new(5, 0, 80, ""),
+                    NativeItem::new(1, width - 120, width, ""),
+                ];
+                if let Some((l, r)) =
+                    activity_bounds(&items, width, scale, Settings::default().notch_layout())
+                {
+                    for value in [
+                        0.0,
+                        Settings::default().notch_layout().idle_width * scale,
+                        Settings::default().notch_layout().envelope() * scale,
+                        1000.0,
+                    ] {
+                        let (a, b) = activity_span(width, scale, (r - l) as f32, value);
+                        assert!(a >= l && b <= r && b > a);
+                        assert!((a + b - width).abs() <= 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activity_hub_stays_centered_on_hover_and_never_overlaps_status() {
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            for width in (360..=3840).step_by(31) {
+                let mut base = vec![
+                    NativeItem::new(5, 0, (60.0 * scale) as i32, "File"),
+                    NativeItem::new(1, width - (120.0 * scale) as i32, width, ""),
+                ];
+                if let Some(bounds) =
+                    activity_bounds(&base, width, scale, Settings::default().notch_layout())
+                {
+                    let original = base.clone();
+                    append_activity(
+                        &mut base,
+                        bounds,
+                        scale,
+                        Some(("Track", "Artist", true)),
+                        false,
+                        Some("Timer"),
+                    );
+                    let collapsed = native_cluster(&base, 2).unwrap();
+                    let mut expanded = original;
+                    append_activity(
+                        &mut expanded,
+                        bounds,
+                        scale,
+                        Some(("Track", "Artist", true)),
+                        true,
+                        None,
+                    );
+                    let opened = native_cluster(&expanded, 2).unwrap();
+                    assert_eq!((collapsed.0, collapsed.1), (opened.0, opened.1));
+                    assert!((2 * opened.0 + opened.1 - width).abs() <= 2);
+                    assert!(expanded.iter().any(|i| i.action == MEDIA_OPEN));
+                    for (index, a) in expanded.iter().enumerate() {
+                        for b in &expanded[index + 1..] {
+                            assert!(a.left >= b.right || a.right <= b.left);
+                        }
+                    }
                 }
             }
         }
@@ -1879,7 +4005,7 @@ mod tests {
             assert!(!items.iter().any(|i| matches!(i.action, 4 | 7)));
         }
         assert_eq!(item_label(1), "Control Center");
-        assert_eq!(item_label(2), "Search");
+        assert_eq!(item_label(2), "Universal Search");
         assert_eq!(item_label(8), "Internet");
         assert_eq!(item_label(BATTERY_ACTION), "Battery");
     }
@@ -2025,7 +4151,7 @@ mod tests {
         assert!(safe.contains("Artist  Name"));
         assert!(media_hover_text(MEDIA_OPEN, "", "", "").contains("Unknown artist"));
         assert!(media_hover_text(MEDIA_OPEN, "Track", "Artist", "Spotify")
-            .contains("Click to open app"));
+            .contains("Open Control Center"));
         assert!(media_hover_text(MEDIA_OPEN, "Track", "Artist", "Spotify")
             .contains("Right-click to move to Dock"));
         assert_ne!(MEDIA_OPEN, MEDIA_RETURN);
@@ -2094,6 +4220,30 @@ mod tests {
         assert!(regions.iter().all(|r| r.is_positive()));
         assert!(regions[0].bounds.2 < 900 && regions[1].bounds.0 > 900);
         assert!(regions.iter().all(|r| r.bounds.3 <= 45));
+    }
+
+    #[test]
+    fn timer_never_overlaps_menu_or_status() {
+        for width in [420, 1024, 1920, 3840] {
+            for scale in [1.0, 1.5, 3.0] {
+                let mut items = vec![
+                    NativeItem::new(5, 0, width / 5, "File"),
+                    NativeItem::new(1, width * 4 / 5, width, ""),
+                ];
+                if let Some(bounds) =
+                    activity_bounds(&items, width, scale, Settings::default().notch_layout())
+                {
+                    append_activity(&mut items, bounds, scale, None, false, Some("05:00"));
+                }
+                for timer in items.iter().filter(|i| i.action == TIMER_ACTION) {
+                    assert!(timer.left >= 0 && timer.right <= width);
+                    assert!(items
+                        .iter()
+                        .filter(|i| i.action != TIMER_ACTION)
+                        .all(|i| timer.right <= i.left || timer.left >= i.right));
+                }
+            }
+        }
     }
 
     #[test]

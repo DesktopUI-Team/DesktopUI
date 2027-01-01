@@ -179,6 +179,64 @@ pub fn pixel_rect(
     )
 }
 
+/// Shared primary-dock utility reservation. The trailing edge is outside
+/// the app/media area; hidden shortcuts consume no space.
+pub fn dock_utility_span(icon: f32, gap: f32, settings: bool, calendar: bool) -> f32 {
+    (icon + gap) * (u8::from(settings) + u8::from(calendar)) as f32
+}
+
+pub fn dock_utilities(
+    panel: Rect,
+    right: f32,
+    icon: f32,
+    gap: f32,
+    settings: bool,
+    calendar: bool,
+) -> (f32, Rect, Rect) {
+    let left = right - dock_utility_span(icon, gap, settings, calendar);
+    let rect_at = |index: u8| {
+        Rect::from_min_size(
+            pos2(
+                left + f32::from(index) * (icon + gap),
+                panel.bottom() - 9.0 - icon,
+            ),
+            Vec2::splat(icon),
+        )
+    };
+    (
+        left,
+        if settings { rect_at(0) } else { Rect::NOTHING },
+        if calendar {
+            rect_at(u8::from(settings))
+        } else {
+            Rect::NOTHING
+        },
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn utility_reservation_respects_visibility_and_never_overlaps() {
+    let panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 64.0));
+    for settings in [false, true] {
+        for calendar in [false, true] {
+            let (left, gear, cal) = dock_utilities(panel, 450.0, 48.0, 6.0, settings, calendar);
+            assert_eq!(
+                450.0 - left,
+                dock_utility_span(48.0, 6.0, settings, calendar)
+            );
+            assert_eq!(gear.is_positive(), settings);
+            assert_eq!(cal.is_positive(), calendar);
+            for r in [gear, cal].into_iter().filter(|r| r.is_positive()) {
+                assert!(r.left() >= left && r.right() <= 450.0 && panel.contains_rect(r));
+            }
+            if settings && calendar {
+                assert!(gear.right() < cal.left());
+            }
+        }
+    }
+}
+
 /// The maximum radius is half the shorter dimension. Changing roundness
 /// cannot change the dock rectangle, icon sizes, layout, or its anchor.
 pub fn dock_corner_radius(rect: Rect, roundness: u8) -> f32 {

@@ -594,6 +594,7 @@ pub struct Preview {
     group: Option<String>,
     pending: Option<(String, Instant)>,
     requested: Option<String>,
+    explicit_group: Option<String>,
     blocked: Option<String>,
     last_inside: Instant,
 }
@@ -606,9 +607,18 @@ impl Preview {
             group: None,
             pending: None,
             requested: None,
+            explicit_group: None,
             blocked: None,
             last_inside: Instant::now(),
         }
+    }
+
+    pub(crate) fn has_request(&self) -> bool {
+        self.requested.is_some()
+    }
+
+    pub(crate) fn overview_key(&self) -> Option<&str> {
+        self.requested.as_deref().or(self.explicit_group.as_deref())
     }
 
     pub fn is_open(&self) -> bool {
@@ -634,13 +644,30 @@ impl Preview {
     }
 
     fn hide(&mut self) {
-        if self.is_open() {
+        let was_open = self.is_open();
+        if was_open {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
         self.thumbnails.clear();
+        if was_open {
+            // DWM registrations are RAII-owned. Also shrink the now-hidden
+            // redirected destination so a large preview does not remain resident.
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    1,
+                    1,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
         self.group = None;
+        self.explicit_group = None;
         *self.state.content.borrow_mut() = None;
         self.state.hovered.set(None);
         self.state.pressed.set(None);
@@ -794,7 +821,9 @@ impl Preview {
             if let Some(target) = targets.iter().find(|t| t.key == key.as_str()) {
                 if self.group.as_deref() == Some(target.key) {
                     self.last_inside = now;
-                    return true;
+                    self.explicit_group = Some(key.clone());
+                    // Let the explicit request rebuild a hover preview with
+                    // every current-desktop window rather than local ones.
                 }
                 self.hide();
                 let opened = Layout::for_edge(
@@ -807,7 +836,10 @@ impl Preview {
                 .is_some_and(|layout| {
                     self.show(dock, target.key, target.windows.to_vec(), layout, 0, light)
                 });
-                if !opened {
+                if opened {
+                    self.explicit_group = Some(key.clone());
+                    self.last_inside = now;
+                } else {
                     // Even if native preview creation fails, grouped click is a
                     // window picker, not the old arbitrary cycling behavior.
                     let entries: Vec<_> = target
@@ -857,14 +889,19 @@ impl Preview {
                         (c.windows.clone(), c.layout.clone(), c.page, c.light, reflow)
                     };
                     // Keep the cards in the same order when z-order changes.
-                    windows.retain(|w| target.windows.iter().any(|new| new.hwnd == w.hwnd));
+                    windows.retain(|w| target.windows.iter().any(|new| new.same_native_window(w)));
                     for w in &mut windows {
-                        if let Some(new) = target.windows.iter().find(|new| new.hwnd == w.hwnd) {
+                        if let Some(new) =
+                            target.windows.iter().find(|new| new.same_native_window(w))
+                        {
                             *w = new.clone();
                         }
                     }
                     for w in target.windows {
-                        if !windows.iter().any(|existing| existing.hwnd == w.hwnd) {
+                        if !windows
+                            .iter()
+                            .any(|existing| existing.same_native_window(w))
+                        {
                             windows.push(w.clone());
                         }
                     }
@@ -918,7 +955,12 @@ impl Preview {
                     return true;
                 }
                 // A short grace period bridges the gap from the icon to the popup.
-                if hovered.is_none() && now.duration_since(self.last_inside) < LEAVE_DELAY {
+                let grace = if self.explicit_group.as_deref() == Some(key.as_str()) {
+                    Duration::from_secs(2)
+                } else {
+                    LEAVE_DELAY
+                };
+                if hovered.is_none() && now.duration_since(self.last_inside) < grace {
                     if self.state.hovered.take().is_some() {
                         unsafe {
                             let _ = InvalidateRect(self.hwnd, None, false);

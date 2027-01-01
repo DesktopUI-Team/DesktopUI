@@ -84,9 +84,7 @@ fn entry_category(section: Category, text: &str) -> Category {
     if matches!(section, Category::KnownIssues | Category::Fixes) {
         return section;
     }
-    let lower = text
-        .trim_start_matches(|c: char| matches!(c, '*' | '_' | '`'))
-        .to_lowercase();
+    let lower = text.trim_start_matches(['*', '_', '`']).to_lowercase();
     if ["added ", "introduced ", "new ", "enabled ", "implemented "]
         .iter()
         .any(|&s| lower.starts_with(s))
@@ -193,13 +191,11 @@ fn list_line(line: &str) -> (NoteKind, &str) {
         return (NoteKind::Bullet, text);
     }
     let count = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if count > 0 && count <= 6 {
-        if s[count..].starts_with(". ") || s[count..].starts_with(") ") {
-            return (
-                NoteKind::Numbered(format!("{}.", &s[..count])),
-                &s[count + 2..],
-            );
-        }
+    if count > 0 && count <= 6 && (s[count..].starts_with(". ") || s[count..].starts_with(") ")) {
+        return (
+            NoteKind::Numbered(format!("{}.", &s[..count])),
+            &s[count + 2..],
+        );
     }
     if let Some(text) = s.strip_prefix("> ") {
         return (NoteKind::Quote, text);

@@ -70,6 +70,50 @@ pub fn enable_topbar_alpha(hwnd: HWND) -> bool {
     }
 }
 
+/// Constant opacity for the compact notch renderer, combined with its
+/// existing black color key. Only a verified current-process window can
+/// be changed. The shaped native region remains the input boundary.
+pub(crate) fn ensure_notch_opacity(hwnd: HWND, alpha: u8) -> bool {
+    // SAFETY: borrowed HWND verified against our process, and initialized
+    // storage for Win32's output parameters. No foreign window is modified.
+    unsafe {
+        let mut owner = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut owner)) == 0 || owner != std::process::id() {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flags = LWA_COLORKEY | LWA_ALPHA;
+        if ex & WS_EX_LAYERED.0 as isize != 0 {
+            let (mut key, mut current, mut actual) =
+                (COLORREF(0), 0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+            if GetLayeredWindowAttributes(
+                hwnd,
+                Some(&mut key),
+                Some(&mut current),
+                Some(&mut actual),
+            )
+            .is_ok()
+                && key == COLORREF(0)
+                && current == alpha
+                && actual.contains(flags)
+            {
+                return true;
+            }
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        }
+        if SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, flags).is_ok() {
+            true
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            // Preserve the old, opaque color-key path when the compositor
+            // rejects constant alpha; leave the real input region intact.
+            let _ = enable_topbar_alpha(hwnd);
+            false
+        }
+    }
+}
+
 /// Verify that the compositor still has the key after a viewport update.
 pub fn topbar_color_key_active(hwnd: HWND) -> bool {
     unsafe {
@@ -166,6 +210,20 @@ pub fn keep_topmost(hwnd: HWND) {
         );
     }
 }
+/// A read-only, bounded occlusion check for a foreground app that changes
+/// its topmost state without switching focus. Do not raise against unrelated
+/// windows (for example shell menus or another program's popup).
+pub fn foreground_covers_notch(own: HWND, foreground: isize, x: i32, y: i32) -> bool {
+    let foreground = HWND(foreground as *mut std::ffi::c_void);
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        foreground != own
+            && !hit.0.is_null()
+            && hit != own
+            && (hit == foreground || GetAncestor(hit, GA_ROOT) == foreground)
+    }
+}
+
 pub fn set_interactive(hwnd: HWND, active: bool) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -360,8 +418,17 @@ pub fn desktop_or_topbar_panel_foreground(panel_title: Option<&str>) -> bool {
 
 /// Read only the foreground application's visible bounds. Never resize or
 /// relocate another process's windows, and ignore the desktop and shell bars.
-pub fn foreground_bounds(own: HWND) -> Option<(RECT, bool)> {
-    window_bounds(unsafe { GetForegroundWindow() }, own)
+/// Sample the foreground once. The third value identifies a genuinely
+/// borderless window (including one that Windows reports as maximized).
+/// Other dock policies continue to use the original bounds/zoomed pair.
+pub fn foreground_bounds(own: HWND) -> Option<(RECT, bool, bool)> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let (bounds, zoomed) = window_bounds(hwnd, own)?;
+    // SAFETY: hwnd is a borrowed OS window validated by window_bounds.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    let borderless =
+        style != 0 && style & WS_CAPTION.0 as isize == 0 && style & WS_THICKFRAME.0 as isize == 0;
+    Some((bounds, zoomed, borderless))
 }
 
 pub fn window_bounds(h: HWND, own: HWND) -> Option<(RECT, bool)> {
@@ -429,7 +496,7 @@ pub struct AcrylicBackdrop {
     unsupported: bool,
     last: Option<(i32, i32, i32, i32, i32, bool)>,
     configured_light: Option<bool>,
-    configured_region: Option<(i32, i32, i32)>,
+    configured_region: Option<Vec<HitRegion>>,
     retry_after: Option<std::time::Instant>,
 }
 
@@ -535,8 +602,41 @@ impl AcrylicBackdrop {
         diameter: i32,
         light: bool,
     ) -> bool {
+        let region = HitRegion {
+            bounds: (0, 0, w, h),
+            diameter: diameter.clamp(0, w.min(h).max(0)),
+        };
+        self.show_region(dock, x, y, w, h, diameter, &[region], light)
+    }
+
+    /// Match the Activity Hub's cutout exactly. Only used after the reveal
+    /// settles; no backdrop is repositioned on animation frames.
+    pub fn show_shaped(
+        &mut self,
+        dock: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        regions: &[HitRegion],
+        light: bool,
+    ) -> bool {
+        self.show_region(dock, x, y, w, h, 0, regions, light)
+    }
+
+    fn show_region(
+        &mut self,
+        dock: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        diameter: i32,
+        regions: &[HitRegion],
+        light: bool,
+    ) -> bool {
         use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-        if self.unsupported || w < 1 || h < 1 {
+        if self.unsupported || w < 1 || h < 1 || regions.is_empty() {
             self.hide();
             return false;
         }
@@ -559,7 +659,10 @@ impl AcrylicBackdrop {
         let signature = (x, y, w, h, diameter, light);
         // Never compete for z-order with another window. If the small surface
         // is not immediately behind our renderer, fall back to tint.
-        if self.active && self.last == Some(signature) {
+        if self.active
+            && self.last == Some(signature)
+            && self.configured_region.as_deref() == Some(regions)
+        {
             if unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() == Some(backdrop) {
                 return true;
             }
@@ -587,17 +690,11 @@ impl AcrylicBackdrop {
                 self.configured_light = None;
             }
         }
-        let diameter = diameter.clamp(0, w.min(h));
-        let region = (w, h, diameter);
-        if self.configured_region != Some(region) {
-            let rounded = HitRegion {
-                bounds: (0, 0, w, h),
-                diameter,
-            };
-            self.configured_region = set_hit_regions(backdrop, &[rounded]).then_some(region);
+        if self.configured_region.as_deref() != Some(regions) {
+            self.configured_region = set_hit_regions(backdrop, regions).then(|| regions.to_vec());
         }
         if self.configured_light != Some(light)
-            || self.configured_region != Some(region)
+            || self.configured_region.as_deref() != Some(regions)
             || unsafe { SetWindowPos(backdrop, dock, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) }
                 .is_err()
             || unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() != Some(backdrop)
@@ -693,21 +790,205 @@ pub fn place_if_changed(hwnd: HWND, desired: RECT) {
         });
     }
 }
-/// A brief translucent window silhouette that travels from the window's
-/// physical bounds to its dock icon. No capture, hooks, or desktop-wide
-/// rendering. The real minimize request remains the ordinary Windows action.
+/// Bounded DWM relationships to one actual application window. The compositor
+/// owns the source pixels; we only vary the documented source/destination
+/// rectangles. No desktop capture, texture readback or synthetic silhouette.
+struct MotionThumbnail {
+    handles: Vec<isize>,
+    identity: crate::types::WindowIdentity,
+    size: SIZE,
+}
+impl MotionThumbnail {
+    fn source_valid(identity: crate::types::WindowIdentity) -> bool {
+        let source = HWND(identity.0 as *mut std::ffi::c_void);
+        unsafe {
+            let mut pid = 0;
+            let thread = GetWindowThreadProcessId(source, Some(&mut pid));
+            if thread == 0
+                || pid == std::process::id()
+                || pid != identity.1
+                || thread != identity.2
+                || !IsWindow(source).as_bool()
+                || !IsWindowVisible(source).as_bool()
+            {
+                return false;
+            }
+            // Never display a cloaked window (e.g. from a different
+            // virtual desktop). Fail closed if the state is not known.
+            use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(source, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
+                .is_ok()
+                && cloaked == 0
+        }
+    }
+
+    fn new(
+        destination: HWND,
+        identity: crate::types::WindowIdentity,
+        window: [i32; 4],
+        icon: [i32; 4],
+        edge: crate::settings::DockEdge,
+        budget: usize,
+    ) -> Option<Self> {
+        use windows::Win32::Graphics::Dwm::*;
+        if !Self::source_valid(identity) {
+            return None;
+        }
+        unsafe {
+            if !DwmIsCompositionEnabled().ok()?.as_bool() {
+                return None;
+            }
+            let source = HWND(identity.0 as *mut std::ffi::c_void);
+            let first = DwmRegisterThumbnail(destination, source).ok()?;
+            let mut thumb = Self {
+                handles: vec![first],
+                identity,
+                size: SIZE::default(),
+            };
+            thumb.size = DwmQueryThumbnailSourceSize(first).ok()?;
+            if thumb.size.cx <= 0 || thumb.size.cy <= 0 {
+                return None;
+            }
+            let count = crate::dock_features::genie_band_count(
+                window,
+                icon,
+                [thumb.size.cx, thumb.size.cy],
+                edge,
+                budget,
+            );
+            for _ in 1..count {
+                match DwmRegisterThumbnail(destination, source) {
+                    Ok(handle) if !thumb.handles.contains(&handle) => thumb.handles.push(handle),
+                    Ok(_) | Err(_) => {
+                        // Some compositor configurations may reject multiple
+                        // relationships. Retain one real preview, not a dummy.
+                        thumb.single();
+                        break;
+                    }
+                }
+            }
+            Some(thumb)
+        }
+    }
+
+    fn single(&mut self) {
+        for handle in self.handles.drain(1..) {
+            unsafe {
+                let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(handle);
+            }
+        }
+    }
+
+    fn update(
+        &self,
+        edge: crate::settings::DockEdge,
+        frame: &crate::dock_features::GenieFrame,
+        canvas: [i32; 4],
+        previous: Option<(&crate::dock_features::GenieFrame, [i32; 4])>,
+    ) -> bool {
+        use windows::Win32::Graphics::Dwm::*;
+        if frame.count != self.handles.len() {
+            return false;
+        }
+        let initial = !previous.is_some_and(|(old, _)| old.count == frame.count);
+        for (i, &handle) in self.handles.iter().enumerate() {
+            let [left, top, right, bottom] = frame.band_in(i, canvas);
+            let same = previous.is_some_and(|(old, old_canvas)| {
+                old.count == frame.count && old.band_in(i, old_canvas) == [left, top, right, bottom]
+            });
+            if same {
+                continue;
+            }
+            let rc_source = if initial {
+                let [sl, st, sr, sb] = crate::dock_features::genie_source_band(
+                    [self.size.cx, self.size.cy],
+                    edge,
+                    i,
+                    frame.count,
+                );
+                RECT {
+                    left: sl,
+                    top: st,
+                    right: sr,
+                    bottom: sb,
+                }
+            } else {
+                RECT::default()
+            };
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: if initial {
+                    DWM_TNP_RECTDESTINATION
+                        | DWM_TNP_RECTSOURCE
+                        | DWM_TNP_VISIBLE
+                        | DWM_TNP_OPACITY
+                        | DWM_TNP_SOURCECLIENTAREAONLY
+                } else {
+                    DWM_TNP_RECTDESTINATION
+                },
+                rcDestination: RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                rcSource: rc_source,
+                opacity: 255,
+                fVisible: BOOL(1),
+                fSourceClientAreaOnly: BOOL(0),
+                ..Default::default()
+            };
+            if unsafe { DwmUpdateThumbnailProperties(handle, &props) }.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+}
+impl Drop for MotionThumbnail {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            unsafe {
+                let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(handle);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MotionFlight {
+    window: [i32; 4],
+    icon: [i32; 4],
+    edge: crate::settings::DockEdge,
+    style: crate::settings::WindowMotionStyle,
+    path: crate::dock_features::GeniePath,
+    started: std::time::Instant,
+    duration: f32,
+    from: f32,
+    to: f32,
+}
+
 #[derive(Default)]
 pub struct WindowMotion {
     hwnd: Option<HWND>,
-    flight: Option<(RECT, RECT, std::time::Instant, f32)>,
+    thumbnail: Option<MotionThumbnail>,
+    flight: Option<MotionFlight>,
+    last_frame: Option<crate::dock_features::GenieFrame>,
+    last_progress: Option<f32>,
+    canvas: Option<[i32; 4]>,
+    last_canvas: Option<[i32; 4]>,
+    next_tick: Option<std::time::Instant>,
+    slow_frames: u8,
+    shaped: bool,
 }
 
 impl WindowMotion {
     fn create() -> Option<HWND> {
         use windows::{core::w, Win32::System::LibraryLoader::GetModuleHandleW};
         static CLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // The class belongs to DesktopUI; the disabled layered popup neither
-        // accepts input nor takes focus. Windows owns the stock brush.
+        // DWM thumbnails need an ordinary composed top-level destination.
+        // The disabled tool window does not take focus; its existing
+        // HTTRANSPARENT handler also requests transparent hit testing.
         unsafe {
             let module = GetModuleHandleW(None).ok()?;
             let instance = HINSTANCE(module.0);
@@ -717,21 +998,17 @@ impl WindowMotion {
                     hInstance: instance,
                     lpfnWndProc: Some(acrylic_wndproc),
                     lpszClassName: class,
-                    hbrBackground: HBRUSH(GetStockObject(GRAY_BRUSH).0),
+                    hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
                     ..Default::default()
                 }) != 0
             }) {
                 return None;
             }
             CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 class,
                 w!("DesktopUI Window Motion"),
-                WS_POPUP | WS_DISABLED | WS_BORDER,
+                WS_POPUP | WS_DISABLED,
                 0,
                 0,
                 1,
@@ -745,88 +1022,362 @@ impl WindowMotion {
         }
     }
 
-    pub fn begin(&mut self, source: RECT, target: RECT, light: bool, seconds: f32) {
-        self.hide();
-        if source.right <= source.left
-            || source.bottom <= source.top
-            || target.right <= target.left
-            || target.bottom <= target.top
-        {
-            return;
+    pub fn begin(
+        &mut self,
+        identity: crate::types::WindowIdentity,
+        source: RECT,
+        target: RECT,
+        seconds: f32,
+        restoring: bool,
+        edge: crate::settings::DockEdge,
+        band_budget: usize,
+        style: crate::settings::WindowMotionStyle,
+        observed_at: std::time::Instant,
+    ) -> bool {
+        let arr = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        let (window, icon) = if restoring {
+            (arr(target), arr(source))
+        } else {
+            (arr(source), arr(target))
+        };
+        if [window, icon].iter().any(|r| r[2] <= r[0] || r[3] <= r[1]) {
+            self.hide();
+            return false;
         }
+        let to = if restoring { 0.0 } else { 1.0 };
+        // Reverse the last *rendered* deformation, not a newly synthesized
+        // rectangle. When the actual destination changed, start a new path.
+        if let Some(old) = self.flight.filter(|f| {
+            f.to != to
+                && f.edge == edge
+                && f.style == style
+                && (if restoring {
+                    f.window == window
+                } else {
+                    f.icon == icon
+                })
+                && self.thumbnail.as_ref().is_some_and(|thumb| {
+                    thumb.identity == identity && thumb.handles.len() <= band_budget
+                })
+        }) {
+            let from = self.last_progress.unwrap_or(old.from);
+            self.flight = Some(MotionFlight {
+                from,
+                to,
+                started: std::time::Instant::now(),
+                duration: (seconds * (to - from).abs().sqrt()).clamp(0.12, 0.52),
+                ..old
+            });
+            self.next_tick = None;
+            return self.tick(std::time::Duration::ZERO);
+        }
+        self.hide();
         if self.hwnd.is_none() {
             self.hwnd = Self::create();
         }
-        let Some(h) = self.hwnd else {
-            return;
-        };
-        // Never show until the translucent, click-through attributes succeeded.
-        if unsafe {
-            SetLayeredWindowAttributes(h, COLORREF(0), if light { 100 } else { 135 }, LWA_ALPHA)
-        }
-        .is_err()
-        {
-            return;
-        }
-        self.flight = Some((
-            source,
-            target,
-            std::time::Instant::now(),
-            seconds.clamp(0.16, 0.65),
-        ));
-        let _ = self.tick();
-    }
-
-    pub fn tick(&mut self) -> bool {
-        let (Some(h), Some((a, b, started, duration))) = (self.hwnd, self.flight) else {
+        let Some(h) = self.hwnd else { return false };
+        self.thumbnail = MotionThumbnail::new(h, identity, window, icon, edge, band_budget);
+        let Some(thumb) = self.thumbnail.as_ref() else {
             return false;
         };
-        let progress = started.elapsed().as_secs_f32() / duration;
+        if thumb.handles.len() > 1 {
+            self.canvas =
+                crate::dock_features::genie_canvas(window, icon, [thumb.size.cx, thumb.size.cy]);
+        }
+        let duration = seconds.clamp(0.20, 0.52);
+        let started = crate::dock_features::genie_start_time(
+            std::time::Instant::now(),
+            observed_at,
+            std::time::Duration::from_secs_f32(duration),
+        );
+        self.flight = Some(MotionFlight {
+            window,
+            icon,
+            edge,
+            style,
+            path: crate::dock_features::GeniePath::new(
+                window,
+                icon,
+                [thumb.size.cx, thumb.size.cy],
+                edge,
+                thumb.handles.len(),
+            ),
+            started,
+            duration,
+            from: 1.0 - to,
+            to,
+        });
+        self.tick(std::time::Duration::ZERO)
+    }
+
+    fn clear_shape(&mut self) -> bool {
+        if !self.shaped {
+            return true;
+        }
+        let Some(hwnd) = self.hwnd else {
+            self.shaped = false;
+            return true;
+        };
+        // Windows owns the existing region. Removing it frees that region.
+        if unsafe { SetWindowRgn(hwnd, HRGN::default(), false) } == 0 {
+            return false;
+        }
+        self.shaped = false;
+        true
+    }
+
+    fn update_shape(
+        &mut self,
+        frame: &crate::dock_features::GenieFrame,
+        canvas: [i32; 4],
+        edge: crate::settings::DockEdge,
+    ) -> bool {
+        if frame.count == 1 {
+            return self.clear_shape();
+        }
+        let Some(hwnd) = self.hwnd else { return false };
+        if self.shaped
+            && self
+                .last_frame
+                .as_ref()
+                .zip(self.last_canvas)
+                .is_some_and(|(old, old_canvas)| {
+                    old.count == frame.count
+                        && (0..frame.count)
+                            .all(|i| old.band_in(i, old_canvas) == frame.band_in(i, canvas))
+                })
+        {
+            return true;
+        }
+        // A single exact orthogonal polygon is cheaper than repeatedly
+        // creating and combining one GDI region for every thumbnail strip.
+        let (outline, n) = crate::dock_features::genie_outline(frame, canvas, edge);
+        let mut points = [POINT::default(); crate::dock_features::GENIE_OUTLINE_MAX];
+        for (point, xy) in points[..n].iter_mut().zip(&outline[..n]) {
+            *point = POINT { x: xy[0], y: xy[1] };
+        }
+        let mut applied = false;
+        if n >= 4 {
+            // SetWindowRgn owns the handle after success. Otherwise delete it.
+            unsafe {
+                let region = CreatePolygonRgn(&points[..n], WINDING);
+                if !region.0.is_null() {
+                    if SetWindowRgn(hwnd, region, false) != 0 {
+                        applied = true;
+                    } else {
+                        let _ = DeleteObject(HGDIOBJ(region.0));
+                    }
+                }
+            }
+        }
+        if !applied {
+            let mut regions =
+                [HitRegion::rect((0, 0, 0, 0)); crate::dock_features::GENIE_MAX_BANDS];
+            for (i, region) in regions[..frame.count].iter_mut().enumerate() {
+                let [l, t, r, b] = frame.band_in(i, canvas);
+                *region = HitRegion::rect((l, t, r, b));
+            }
+            if !apply_hit_regions(hwnd, &regions[..frame.count], false) {
+                return false;
+            }
+        }
+        self.shaped = true;
+        true
+    }
+
+    pub fn next_delay(&self, interval: std::time::Duration) -> std::time::Duration {
+        use std::time::{Duration, Instant};
+        let delay = self
+            .next_tick
+            .map_or(interval, |at| at.saturating_duration_since(Instant::now()));
+        let remaining = self.flight.map_or(delay, |f| {
+            Duration::from_secs_f32(f.duration).saturating_sub(f.started.elapsed())
+        });
+        delay.min(remaining).max(Duration::from_millis(1))
+    }
+
+    pub fn tick(&mut self, interval: std::time::Duration) -> bool {
+        use std::time::{Duration, Instant};
+        let (Some(h), Some(flight), Some(thumb)) =
+            (self.hwnd, self.flight, self.thumbnail.as_ref())
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        let progress =
+            now.saturating_duration_since(flight.started).as_secs_f32() / flight.duration;
         if progress >= 1.0 {
             self.hide();
             return false;
         }
-        let t = crate::dock_features::ease_arrival(progress);
-        let lerp =
-            |from: i32, to: i32| (from as f32 + (to as f32 - from as f32) * t).round() as i32;
-        let (left, top, right, bottom) = (
-            lerp(a.left, b.left),
-            lerp(a.top, b.top),
-            lerp(a.right, b.right),
-            lerp(a.bottom, b.bottom),
-        );
-        let alpha = (125.0 * (1.0 - progress * 0.85)) as u8;
-        // The HWND is exclusively owned by this object on the GUI thread.
-        let ok = unsafe {
-            SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA).is_ok()
-                && SetWindowPos(
-                    h,
-                    HWND_TOPMOST,
-                    left,
-                    top,
-                    (right - left).max(1),
-                    (bottom - top).max(1),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                )
-                .is_ok()
-        };
-        if !ok {
-            self.hide();
+        if !interval.is_zero()
+            && self
+                .next_tick
+                .is_some_and(|at| !crate::dock_features::genie_frame_due(now, at))
+        {
+            return true;
         }
-        ok
+        // Keep the requested cadence instead of drifting with each UI wake.
+        // Never run multiple native frames to catch up after a late wake.
+        let paced = crate::dock_features::genie_paced_interval(interval, self.slow_frames);
+        self.next_tick = if interval.is_zero() {
+            None
+        } else {
+            Some(crate::dock_features::genie_next_deadline(
+                now,
+                self.next_tick,
+                paced,
+            ))
+        };
+        if !MotionThumbnail::source_valid(thumb.identity) {
+            self.hide();
+            return false;
+        }
+        let q = crate::dock_features::window_motion_progress(
+            flight.style,
+            flight.from,
+            flight.to,
+            progress,
+        );
+        let frame = flight.path.frame(q);
+        let canvas = self
+            .canvas
+            .filter(|c| {
+                frame.bounds[0] >= c[0]
+                    && frame.bounds[1] >= c[1]
+                    && frame.bounds[2] <= c[2]
+                    && frame.bounds[3] <= c[3]
+            })
+            .unwrap_or(frame.bounds);
+        if self.last_frame == Some(frame) && self.last_canvas == Some(canvas) {
+            return true;
+        }
+        let first = self.last_frame.is_none();
+        let [left, top, right, bottom] = canvas;
+        let width = i64::from(right) - i64::from(left);
+        let height = i64::from(bottom) - i64::from(top);
+        let source_area = i64::from(thumb.size.cx) * i64::from(thumb.size.cy);
+        let max_area = source_area.saturating_mul(2).clamp(2_073_600, 16_777_216);
+        let within_budget = width > 0
+            && height > 0
+            && (frame.count == 1
+                || (width <= 8192 && height <= 8192 && width.saturating_mul(height) <= max_area));
+        // The bounded canvas normally stays fixed from start to finish.
+        // This avoids recreating the redirected surface as the taper shrinks.
+        let move_ok = within_budget
+            && (self.last_canvas == Some(canvas)
+                || unsafe {
+                    SetWindowPos(
+                        h,
+                        HWND_TOPMOST,
+                        left,
+                        top,
+                        right - left,
+                        bottom - top,
+                        SWP_NOACTIVATE,
+                    )
+                    .is_ok()
+                });
+        let update_ok = move_ok
+            && self.update_shape(&frame, canvas, flight.edge)
+            && self.thumbnail.as_ref().is_some_and(|thumb| {
+                thumb.update(
+                    flight.edge,
+                    &frame,
+                    canvas,
+                    self.last_frame.as_ref().zip(self.last_canvas),
+                )
+            });
+        if update_ok {
+            if first {
+                unsafe {
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                }
+            }
+            self.last_frame = Some(frame);
+            self.last_canvas = Some(canvas);
+            self.last_progress = Some(q);
+            // Adapt to measured synchronous API cost, not hardware guesses.
+            // Hold the slower cadence for a few frames to avoid oscillations.
+            if now.elapsed()
+                > (interval / 2).clamp(Duration::from_millis(5), Duration::from_millis(10))
+            {
+                self.slow_frames = self.slow_frames.saturating_add(2).min(6);
+            } else {
+                self.slow_frames = self.slow_frames.saturating_sub(1);
+            }
+            let new_paced = crate::dock_features::genie_paced_interval(interval, self.slow_frames);
+            if !interval.is_zero() && new_paced != paced {
+                self.next_tick = Some(now + new_paced);
+            }
+            return true;
+        }
+        // If the compositor refuses a crop or region, make the existing
+        // preview whole again, without blocking the real Windows action.
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        let can_fallback = self.thumbnail.as_ref().is_some_and(|t| t.handles.len() > 1);
+        if can_fallback && self.clear_shape() {
+            if let Some(thumb) = self.thumbnail.as_mut() {
+                thumb.single();
+            }
+            if let Some(flight) = self.flight.as_mut() {
+                flight.path = flight.path.single();
+            }
+            self.last_frame = None;
+            self.last_canvas = None;
+            self.canvas = None;
+            self.next_tick = None;
+            return self.tick(Duration::ZERO);
+        }
+        self.hide();
+        super::motion_policy::preview_failed();
+        false
     }
 
     pub fn hide(&mut self) {
-        if self.flight.take().is_some() {
+        let was_active = self.flight.take().is_some() || self.thumbnail.is_some() || self.shaped;
+        self.last_frame = None;
+        self.last_progress = None;
+        self.canvas = None;
+        self.last_canvas = None;
+        self.next_tick = None;
+        self.slow_frames = 0;
+        if was_active {
             if let Some(h) = self.hwnd {
                 unsafe {
                     let _ = ShowWindow(h, SW_HIDE);
                 }
             }
         }
+        self.thumbnail = None;
+        let shape_ok = self.clear_shape();
+        // Retain only a tiny reusable HWND, never a full-size redirected
+        // compositor backing surface after the short transition completes.
+        let size_ok = !was_active
+            || self.hwnd.is_none_or(|h| unsafe {
+                SetWindowPos(
+                    h,
+                    HWND::default(),
+                    0,
+                    0,
+                    1,
+                    1,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .is_ok()
+            });
+        if !shape_ok || !size_ok {
+            if let Some(h) = self.hwnd.take() {
+                unsafe {
+                    let _ = DestroyWindow(h);
+                }
+            }
+            self.shaped = false;
+        }
     }
 }
-
 impl Drop for WindowMotion {
     fn drop(&mut self) {
         self.hide();

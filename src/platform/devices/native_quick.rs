@@ -189,7 +189,7 @@ fn exact_element(
         }
         let item = found.GetElement(0)?;
         ensure!(
-            item.CurrentAutomationId()?.to_string() == id && item.CurrentProcessId()? as u32 == pid,
+            item.CurrentAutomationId()? == id && item.CurrentProcessId()? as u32 == pid,
             "Windows switch identity changed"
         );
         Ok(Some(item))
@@ -456,7 +456,7 @@ fn toggle(automation: &IUIAutomation, which: Switch) -> (Result<bool>, Option<(S
                 _ => anyhow::bail!("Current state of the Windows switch is unknown"),
             };
             ensure!(
-                target.CurrentAutomationId()?.to_string() == which.id()
+                target.CurrentAutomationId()? == which.id()
                     && target.CurrentProcessId()? as u32 == pid
                     && still_foreground(h, pid)
                     && modifiers_released()

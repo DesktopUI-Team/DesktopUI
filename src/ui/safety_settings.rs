@@ -5,527 +5,542 @@ use std::time::{Duration, Instant};
 
 pub(super) fn show(ui: &mut Ui, p: Palette, next: &mut Settings, out: &mut Vec<Command>) {
     let state = release_safety_state(ui.ctx());
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        let (key, bytes) = tab_artwork(SettingsTab::Privacy, p);
-        if !paint_embedded_icon(ui.painter(), rect, key, bytes) {
-            glyph(ui.painter(), rect.center(), Icon::Shield, p.accent);
-        }
-        ui.heading("Privacy & Safety");
-    });
-    msg(ui, p, "Choose which Windows features DesktopUI may use. Changes to Windows still require confirmation.");
-    settings_card(ui, p, "System permissions", |ui| {
-        if next.mode == Mode::Replacement && ui.button("Revoke taskbar replacement").clicked() {
-            next.mode = Mode::Floating;
-        }
-        resettable_detail_switch(
-            ui,
-            p,
-            &mut next.top_bar_enabled,
-            false,
-            "TopBar integration",
-            "Enable the optional desktop top bar.",
-            Some(Icon::Window),
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.shortcuts.enabled,
-            false,
-            "Global keyboard shortcuts",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.avoid_window_overlap,
-            false,
-            "Reserve Windows work area",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.window_placement_actions,
-            false,
-            "Window placement actions",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.startup_app_actions,
-            false,
-            "Startup application actions",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.stack_drop_copy,
-            false,
-            "Copy dropped files to folder stacks",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.file_drop_focus,
-            false,
-            "Focus apps on file drop",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.show_notification_badges,
-            false,
-            "Read notification badges",
-        );
-        if ui
-            .add_enabled(
-                next.show_notification_badges,
-                Button::new("Request Windows notification permission"),
-            )
-            .clicked()
-        {
-            out.push(Command::NotificationAccess);
-        }
-        if ui.button("Manage Windows app permissions").clicked() {
-            out.push(Command::Uri("ms-settings:privacy"));
-        }
-        if ui
-            .button("Clear audio and brightness session permissions")
-            .clicked()
-        {
-            out.push(Command::RevokeSessionPermissions);
-        }
-        msg(ui, p, "Turning off badges stops DesktopUI's use of notification data. Windows manages the underlying OS permission.");
-    });
-    settings_card(ui, p, "Accessibility", |ui| {
-        resettable_detail_switch(
-            ui,
-            p,
-            &mut next.high_contrast_settings,
-            false,
-            "High contrast settings",
-            "Use strong text, borders, and selection contrast in Settings.",
-            None,
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.follow_windows_motion,
-            true,
-            "Follow Windows animation preference",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.reduced_motion,
-            false,
-            "Always reduce motion",
-        );
-        ui.label(if state.os_reduced_motion {
-            "Windows animations are disabled."
-        } else {
-            "Windows has not requested reduced motion."
-        });
-        if ui
-            .button(if state.presentation {
-                "End presentation mode"
-            } else {
-                "Start presentation mode"
-            })
-            .clicked()
-        {
-            out.push(Command::TogglePresentation);
-        }
-        msg(ui, p, "Presentation mode lasts for this session. It hides notification badges, dock media and TopBar; it leaves navigation available.");
-    });
-    settings_card(ui, p, "System modification warnings", |ui| {
-        ui.label("Required for protected actions");
-        msg(
-            ui,
-            p,
-            "Warnings cannot be disabled. Restoring Windows is always available.",
-        );
-    });
-    settings_card(ui, p, "Protection & recovery", |ui| {
-        resettable_switch(
-            ui,
-            p,
-            &mut next.lock_dock_layout,
-            false,
-            "Lock dock arrangement",
-        );
-        ui.add_enabled_ui(next.mode != Mode::Replacement, |ui| {
-            resettable_switch(
-                ui,
-                p,
-                &mut next.emergency_restore,
-                true,
-                "Emergency restore shortcut",
-            );
-        });
-        ui.label(match crate::platform::notifications::emergency_status() {
-            1 => "Emergency shortcut registered",
-            2 => "Shortcut unavailable — use Restore Windows Desktop below",
-            _ => "Shortcut disabled or awaiting registration",
-        });
-        shortcut_keycaps(ui, p, &["Ctrl", "Alt", "Shift", "D"]);
-        if ui.button("Restore Windows Desktop").clicked() {
-            out.push(Command::Restore);
-        }
-        if ui.button("Restore last healthy layout…").clicked() {
-            out.push(Command::RestoreRecoverySnapshot);
-        }
-        if ui
-            .button(if state.paused {
-                "Resume desktop integrations…"
-            } else {
-                "Pause desktop integrations"
-            })
-            .clicked()
-        {
-            out.push(Command::ToggleIntegrationPause);
-        }
-        msg(ui, p, "Pausing saves a safe floating layout. Resume is session-only and requires confirmation again.");
-        resettable_switch(
-            ui,
-            p,
-            &mut next.exit_on_unresponsive,
-            false,
-            "Exit DesktopUI after repeated responsiveness failures",
-        );
-        msg(ui, p, "A separate health check samples completed frames every five minutes. After one missed check, recovery is requested; optional exit after two missed checks lets the recovery watcher restore Windows. Normal inactivity is not a freeze.");
-        ui.label(format!(
-            "Consecutive missed health checks: {}",
-            state.health_misses
-        ));
-        let compatibility = ui.ctx().data_mut(|d| {
-            d.get_temp::<Compatibility>(Id::new("desktopui-compatibility"))
-                .unwrap_or_default()
-        });
-        if compatibility.safe_mode {
-            ui.label(
-                RichText::new("Preferences protected for this session")
-                    .strong()
-                    .color(p.danger),
-            );
-            msg(ui, p, "Repeated unfinished startups, an explicit recovery launch, or an unreadable profile can temporarily limit system integrations. Your saved preferences will not be overwritten.");
-        } else {
-            msg(ui, p, "Normal Windows shutdowns do not trigger restricted preferences. Recovery journals remain active to restore the native taskbar after interruptions.");
-        }
-    });
-    settings_card(ui, p, "Recently changed settings", |ui| {
-        if state.history.is_empty() {
-            msg(ui, p, "No preference edits in this session.");
-        }
-        for names in state.history.iter().take(5) {
-            ui.label(names.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !state.history.is_empty() && state.preview_seconds.is_none(),
-                    Button::new("Undo latest preference edit"),
-                )
-                .clicked()
-            {
-                out.push(Command::UndoPreferenceChange);
-            }
-            if ui.button("Clear change history").clicked() {
-                out.push(Command::ClearPreferenceHistory);
-            }
-        });
-        msg(ui, p, "Session-only history; values and personal file paths are not displayed. Undo does not grant system permissions.");
-    });
-    settings_card(ui, p, "Reset individual categories", |ui| {
-        let defaults = Settings::default();
-        if ui.button("Reset accessibility & motion").clicked() {
-            next.follow_windows_motion = defaults.follow_windows_motion;
-            next.reduced_motion = defaults.reduced_motion;
-            next.high_contrast_settings = defaults.high_contrast_settings;
-            next.animations = defaults.animations;
-            next.animation_profile = defaults.animation_profile;
-            next.animation_speed = defaults.animation_speed;
-        }
-        if ui.button("Reset dock visuals").clicked() {
-            next.theme = defaults.theme;
-            next.icon_size = defaults.icon_size;
-            next.dock_size = defaults.dock_size;
-            next.icon_spacing = defaults.icon_spacing;
-            next.opacity = defaults.opacity;
-            next.dock_roundness = defaults.dock_roundness;
-            next.icon_shape = defaults.icon_shape;
-            next.liquid_glass = defaults.liquid_glass;
-            next.dock_style = defaults.dock_style;
-        }
-        if ui.button("Reset performance preferences").clicked() {
-            next.low_resource_mode = defaults.low_resource_mode;
-            next.performance_profile = defaults.performance_profile;
-            next.suspend_inactive_displays = defaults.suspend_inactive_displays;
-            next.adaptive_rendering = defaults.adaptive_rendering;
-            next.adaptive_effects = defaults.adaptive_effects;
-            next.gaming_optimization = defaults.gaming_optimization;
-            next.battery_saver_mode = defaults.battery_saver_mode;
-            next.frame_rate_limit = defaults.frame_rate_limit;
-        }
-        msg(ui, p, "Resets affect the named category only. Pins, system integrations and update settings are retained.");
-    });
-    settings_card(ui, p, "Local activity & search privacy", |ui| {
-        resettable_switch(
-            ui,
-            p,
-            &mut next.personal_file_search,
-            true,
-            "Allow personal filename search",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.show_recent_apps,
-            false,
-            "Remember recent applications",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.show_frequent_apps,
-            false,
-            "Track frequently used applications this session",
-        );
-        resettable_switch(
-            ui,
-            p,
-            &mut next.notification_history,
-            false,
-            "Keep notification activity history",
-        );
-        if ui.button("Clear local activity").clicked() {
-            out.push(Command::ClearLocalActivity);
-        }
-        msg(ui, p, "File indexing reads names and paths, not contents, and uses an in-memory cache. Clearing activity retains pinned apps and backups. Windows maintains its own activity separately.");
-    });
-    settings_card(ui, p, "Local storage & worker health", |ui| {
-        ui.label(format!(
-            "Inactive displays: {} · Session: {}",
-            state.idle_displays,
-            if state.idle_session { "Idle" } else { "Active" }
-        ));
-        ui.label(format!(
-            "Icon texture estimate: {:.1} MiB",
-            state.texture_bytes as f64 / 1048576.0
-        ));
-        ui.label(format!(
-            "Icon disk cache (last maintenance): {:.1} MiB",
-            crate::platform::icons::disk_bytes() as f64 / 1048576.0
-        ));
-        ui.label(format!(
-            "Icon worker: {}",
-            crate::platform::shell_worker::status(true)
-        ));
-        ui.label(format!(
-            "Application catalogue worker: {}",
-            crate::platform::shell_worker::status(false)
-        ));
-        ui.label(if state.settings_pending {
-            "Settings writer: queued / saving"
-        } else {
-            "Settings writer: idle"
-        });
-        ui.label(
-            RichText::new("Disk write protection active")
-                .strong()
-                .color(p.accent),
-        );
-        msg(ui, p, "Routine saves are coalesced (5 seconds between normal attempts, up to 12 per minute and 120 per hour). Icon cache writes are limited to 16 per 5 minutes. New taskbar changes have separate limits; emergency restoration is never rate-limited. One final shutdown save is reserved.");
-        if ui.button("Clear icon cache").clicked() {
-            out.push(Command::ClearIconCache);
-        }
-        msg(ui, p, "Only DesktopUI-owned icon cache files are removed. Visible icons may be recreated immediately.");
-        if ui
-            .add_enabled(
-                !state.repair_pending,
-                Button::new("Repair pinned shortcuts…"),
-            )
-            .clicked()
-        {
-            out.push(Command::RepairPinnedShortcuts);
-        }
-        msg(ui, p, "Only unique matching local executable paths are suggested. Review replacements before applying them.");
-    });
-    settings_card(ui, p, "System compatibility dashboard", |ui| {
-        ui.label(format!(
-            "Distribution: {}",
-            if crate::platform::standalone_distribution() {
-                "Standalone"
-            } else {
-                "Packaged"
-            }
-        ));
-        ui.label(format!(
-            "Remote session: {}",
-            if state.remote {
-                "Detected — conservative rendering"
-            } else {
-                "Not detected"
-            }
-        ));
-        ui.label(format!(
-            "Memory pressure: {}",
-            if state.constrained_memory {
-                "Constrained — smaller caches"
-            } else {
-                "Normal / unknown"
-            }
-        ));
-        ui.label(format!(
-            "Taskbar recovery journal: {}",
-            if crate::platform::taskbar::recovery_pending() {
-                "Present — preserve until restored"
-            } else {
-                "No pending recovery detected"
-            }
-        ));
-        msg(ui, p, "Capability detection is not a guarantee of compatibility. See device and integration results below.");
-    });
-    settings_card(ui, p, "Known issues", |ui| {
-        msg(ui, p, "Airplane mode and Night light may depend on the Windows build. Open the corresponding Windows Settings page when direct controls are unavailable.");
-        msg(ui, p, "Other taskbar customization apps can conflict with Replacement mode. Use Floating mode if Explorer becomes unstable.");
-        msg(ui, p, "Launcher indexing is bounded and may omit folders. If search hangs, close the launcher or use File Explorer.");
-        msg(ui, p, "New Windows builds, multi-monitor layouts and sleep/wake require manual compatibility testing.");
-        ui.hyperlink_to(
-            "Current issue tracker",
-            "https://github.com/DesktopUI-Team/DesktopUI/issues",
-        );
-    });
-    settings_card(ui, p, "Configuration backups", |ui| {
-        msg(ui, p, "Two integrity-checked recovery generations are created automatically when preferences change. Update backups are separate from recovery generations.");
-        ui.horizontal_wrapped(|ui| {
-            for (label, command) in [
-                ("Create backup", Command::BackupPreferences),
-                ("Restore manual backup…", Command::RestoreManualBackup),
-                ("Restore update backup…", Command::RestoreBackup),
-                ("Export preferences", Command::ExportProfile),
-                ("Import preferences…", Command::ImportProfile),
-            ] {
-                if ui.button(label).clicked() {
-                    out.push(command);
+    let page = section_navigation(
+        ui,
+        p,
+        SettingsTab::Privacy,
+        catalog::SAFETY,
+        settings_motion_enabled(next),
+    );
+    match page {
+        catalog::SafetyPage::Home => {}
+        catalog::SafetyPage::Permissions => {
+            settings_card(ui, p, "System permissions", |ui| {
+                if next.mode == Mode::Replacement
+                    && ui.button("Revoke taskbar replacement").clicked()
+                {
+                    next.mode = Mode::Floating;
                 }
-            }
-        });
-        msg(ui, p, "Export saves DesktopUI-profile.toml in the preferences folder. Copy it to the same folder on another computer before importing. Review paths before sharing.");
-    });
-    settings_card(ui, p, "Application exclusions", |ui| {
-        msg(ui, p, "Excluded applications are hidden from the dock and can be excluded from launcher results.");
-        let id = Id::new("exclude-application-path");
-        let mut path = ui
-            .ctx()
-            .data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
-        ui.label("Application executable path");
-        ui.add(
-            TextEdit::singleline(&mut path)
-                .hint_text(r"C:\Apps\Example.exe")
-                .char_limit(1024),
-        );
-        let app = PathBuf::from(path.trim());
-        let valid = app.is_absolute()
-            && app
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-        if ui
-            .add_enabled(
-                valid && next.app_rules.len() < 128,
-                Button::new("Exclude application"),
-            )
-            .clicked()
-        {
-            let key = crate::types::key_of(&app);
-            if let Some(rule) = next
-                .app_rules
-                .iter_mut()
-                .find(|r| crate::types::key_of(&r.app) == key)
-            {
-                rule.hidden = true;
-                rule.hide_from_launcher = true;
-                rule.restore_window_on_open = false;
-                rule.accept_files = false;
-            } else {
-                next.app_rules.push(crate::settings::AppRule {
-                    app,
-                    hidden: true,
-                    hide_from_launcher: true,
-                    ..Default::default()
-                });
-            }
-            path.clear();
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(id, path));
-        let mut any = false;
-        for rule in next.app_rules.iter_mut().filter(|r| r.hidden) {
-            any = true;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    rule.app
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
+                resettable_detail_switch(
+                    ui,
+                    p,
+                    &mut next.top_bar_enabled,
+                    false,
+                    "TopBar integration",
+                    "Enable the optional desktop top bar.",
+                    Some(Icon::Window),
                 );
-                if ui.button("Allow again").clicked() {
-                    rule.hidden = false;
-                    rule.hide_from_launcher = false;
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.shortcuts.enabled,
+                    false,
+                    "Global keyboard shortcuts",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.avoid_window_overlap,
+                    false,
+                    "Reserve Windows work area",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.window_placement_actions,
+                    false,
+                    "Window placement actions",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.startup_app_actions,
+                    false,
+                    "Startup application actions",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.stack_drop_copy,
+                    false,
+                    "Copy dropped files to folder stacks",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.file_drop_focus,
+                    false,
+                    "Focus apps on file drop",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.show_notification_badges,
+                    false,
+                    "Read notification badges",
+                );
+                if ui
+                    .add_enabled(
+                        next.show_notification_badges,
+                        Button::new("Request Windows notification permission"),
+                    )
+                    .clicked()
+                {
+                    out.push(Command::NotificationAccess);
+                }
+                if ui.button("Manage Windows app permissions").clicked() {
+                    out.push(Command::Uri("ms-settings:privacy"));
+                }
+                if ui
+                    .button("Clear audio and brightness session permissions")
+                    .clicked()
+                {
+                    out.push(Command::RevokeSessionPermissions);
+                }
+                msg(ui, p, "Turning off badges stops DesktopUI's use of notification data. Windows manages the underlying OS permission.");
+            });
+            settings_card(ui, p, "System modification warnings", |ui| {
+                ui.label("Required for protected actions");
+                msg(
+                    ui,
+                    p,
+                    "Warnings cannot be disabled. Restoring Windows is always available.",
+                );
+            });
+        }
+        catalog::SafetyPage::Accessibility => {
+            settings_card(ui, p, "Accessibility", |ui| {
+                resettable_detail_switch(
+                    ui,
+                    p,
+                    &mut next.high_contrast_settings,
+                    false,
+                    "High contrast settings",
+                    "Use strong text, borders, and selection contrast in Settings.",
+                    None,
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.follow_windows_motion,
+                    true,
+                    "Follow Windows animation preference",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.reduced_motion,
+                    false,
+                    "Always reduce motion",
+                );
+                ui.label(if state.os_reduced_motion {
+                    "Windows animations are disabled."
+                } else {
+                    "Windows has not requested reduced motion."
+                });
+                if ui
+                    .button(if state.presentation {
+                        "End presentation mode"
+                    } else {
+                        "Start presentation mode"
+                    })
+                    .clicked()
+                {
+                    out.push(Command::TogglePresentation);
+                }
+                msg(ui, p, "Presentation mode lasts for this session. It hides notification badges, dock media and TopBar; it leaves navigation available.");
+            });
+        }
+        catalog::SafetyPage::Recovery => {
+            settings_card(ui, p, "Protection & recovery", |ui| {
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.lock_dock_layout,
+                    false,
+                    "Lock dock arrangement",
+                );
+                ui.add_enabled_ui(next.mode != Mode::Replacement, |ui| {
+                    resettable_switch(
+                        ui,
+                        p,
+                        &mut next.emergency_restore,
+                        true,
+                        "Emergency restore shortcut",
+                    );
+                });
+                ui.label(match crate::platform::notifications::emergency_status() {
+                    1 => "Emergency shortcut registered",
+                    2 => "Shortcut unavailable — use Restore Windows Desktop below",
+                    _ => "Shortcut disabled or awaiting registration",
+                });
+                shortcut_keycaps(ui, p, &["Ctrl", "Alt", "Shift", "D"]);
+                if ui.button("Restore Windows Desktop").clicked() {
+                    out.push(Command::Restore);
+                }
+                if ui.button("Restore last healthy layout…").clicked() {
+                    out.push(Command::RestoreRecoverySnapshot);
+                }
+                if ui
+                    .button(if state.paused {
+                        "Resume desktop integrations…"
+                    } else {
+                        "Pause desktop integrations"
+                    })
+                    .clicked()
+                {
+                    out.push(Command::ToggleIntegrationPause);
+                }
+                msg(ui, p, "Pausing saves a safe floating layout. Resume is session-only and requires confirmation again.");
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.exit_on_unresponsive,
+                    false,
+                    "Exit DesktopUI after repeated responsiveness failures",
+                );
+                msg(ui, p, "Inactive rendering is probed with a requested repaint. Repeated failures request restoration; when enabled, the independent recovery watcher also checks the DesktopUI window with bounded Windows message probes. Only DesktopUI may exit, after repeated failures; the recovery watcher does not automatically restart it. Unsaved DesktopUI preferences may be lost; Explorer and other apps are not terminated.");
+                ui.label(format!(
+                    "Consecutive missed health checks: {}",
+                    state.health_misses
+                ));
+                let compatibility = ui.ctx().data_mut(|d| {
+                    d.get_temp::<Compatibility>(Id::new("desktopui-compatibility"))
+                        .unwrap_or_default()
+                });
+                if compatibility.safe_mode {
+                    ui.label(
+                        RichText::new("Preferences protected for this session")
+                            .strong()
+                            .color(p.danger),
+                    );
+                    msg(ui, p, "Repeated unfinished startups, an explicit recovery launch, or an unreadable profile can temporarily limit system integrations. Your saved preferences will not be overwritten.");
+                } else {
+                    msg(ui, p, "Normal Windows shutdowns do not trigger restricted preferences. Recovery journals remain active to restore the native taskbar after interruptions.");
+                }
+            });
+            settings_card(ui, p, "Standalone update recovery", |ui| {
+                msg(ui, p, "Find the previous stable GitHub release. The installer still requires checksum verification and explicit approval. Older releases may not support your current profile.");
+                if ui
+                    .add_enabled(
+                        crate::platform::standalone_distribution(),
+                        Button::new("Find previous stable release…"),
+                    )
+                    .clicked()
+                {
+                    out.push(Command::FindRollback);
                 }
             });
         }
-        if !any {
-            msg(ui, p, "No excluded applications.");
-        }
-        if ui.button("Advanced application rules").clicked() {
-            open_settings_link(ui.ctx(), SettingsTab::Appearance, DesktopPage::Contents);
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(Id::new("setting-anchor"), "Application rules".to_owned())
+        catalog::SafetyPage::Preferences => {
+            settings_card(ui, p, "Recently changed settings", |ui| {
+                if state.history.is_empty() {
+                    msg(ui, p, "No preference edits in this session.");
+                }
+                for names in state.history.iter().take(5) {
+                    ui.label(names.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !state.history.is_empty() && state.preview_seconds.is_none(),
+                            Button::new("Undo latest preference edit"),
+                        )
+                        .clicked()
+                    {
+                        out.push(Command::UndoPreferenceChange);
+                    }
+                    if ui.button("Clear change history").clicked() {
+                        out.push(Command::ClearPreferenceHistory);
+                    }
+                });
+                msg(ui, p, "Session-only history; values and personal file paths are not displayed. Undo does not grant system permissions.");
+            });
+            settings_card(ui, p, "Reset individual categories", |ui| {
+                let defaults = Settings::default();
+                if ui.button("Reset accessibility & motion").clicked() {
+                    next.follow_windows_motion = defaults.follow_windows_motion;
+                    next.reduced_motion = defaults.reduced_motion;
+                    next.high_contrast_settings = defaults.high_contrast_settings;
+                    next.animations = defaults.animations;
+                    next.animation_profile = defaults.animation_profile;
+                    next.animation_speed = defaults.animation_speed;
+                }
+                if ui.button("Reset dock visuals").clicked() {
+                    next.theme = defaults.theme;
+                    next.icon_size = defaults.icon_size;
+                    next.dock_size = defaults.dock_size;
+                    next.icon_spacing = defaults.icon_spacing;
+                    next.opacity = defaults.opacity;
+                    next.dock_roundness = defaults.dock_roundness;
+                    next.icon_shape = defaults.icon_shape;
+                    next.liquid_glass = defaults.liquid_glass;
+                    next.dock_style = defaults.dock_style;
+                }
+                if ui.button("Reset performance preferences").clicked() {
+                    next.low_resource_mode = defaults.low_resource_mode;
+                    next.performance_profile = defaults.performance_profile;
+                    next.suspend_inactive_displays = defaults.suspend_inactive_displays;
+                    next.adaptive_rendering = defaults.adaptive_rendering;
+                    next.adaptive_effects = defaults.adaptive_effects;
+                    next.gaming_optimization = defaults.gaming_optimization;
+                    next.battery_saver_mode = defaults.battery_saver_mode;
+                    next.frame_rate_limit = defaults.frame_rate_limit;
+                }
+                msg(ui, p, "Resets affect the named category only. Pins, system integrations and update settings are retained.");
+            });
+            settings_card(ui, p, "Configuration backups", |ui| {
+                msg(ui, p, "Two integrity-checked recovery generations are created automatically when preferences change. Update backups are separate from recovery generations.");
+                ui.horizontal_wrapped(|ui| {
+                    for (label, command) in [
+                        ("Create backup", Command::BackupPreferences),
+                        ("Restore manual backup…", Command::RestoreManualBackup),
+                        ("Restore update backup…", Command::RestoreBackup),
+                        ("Export preferences", Command::ExportProfile),
+                        ("Import preferences…", Command::ImportProfile),
+                    ] {
+                        if ui.button(label).clicked() {
+                            out.push(command);
+                        }
+                    }
+                });
+                msg(ui, p, "Export saves DesktopUI-profile.toml in the preferences folder. Copy it to the same folder on another computer before importing. Review paths before sharing.");
             });
         }
-    });
-    settings_card(ui, p, "Diagnostic logging", |ui| {
-        resettable_switch(
-            ui,
-            p,
-            &mut next.diagnostic_logging,
-            true,
-            "Keep session diagnostic log",
-        );
-        msg(
-            ui,
-            p,
-            "Only limited local categories are retained. No automatic crash uploads.",
-        );
-    });
-    let open_metrics = ui.ctx().data_mut(|d| {
-        d.get_temp::<String>(Id::new("setting-anchor"))
-            .is_some_and(|s| s == "Performance dashboard")
-    });
-    let metrics = CollapsingHeader::new("Performance dashboard")
-        .open(open_metrics.then_some(true))
-        .show(ui, |ui| performance(ui, p));
-    anchor(ui, &metrics.header_response, "Performance dashboard");
-    if ui.button("Refresh desktop compatibility scan").clicked() {
-        out.push(Command::RefreshCompatibility);
-    }
-    diagnostics_card(ui, p);
-    settings_card(ui, p, "Standalone update recovery", |ui| {
-        msg(ui, p, "Find the previous stable GitHub release. The installer still requires checksum verification and explicit approval. Older releases may not support your current profile.");
-        if ui
-            .add_enabled(
-                crate::platform::standalone_distribution(),
-                Button::new("Find previous stable release…"),
-            )
-            .clicked()
-        {
-            out.push(Command::FindRollback);
+        catalog::SafetyPage::Privacy => {
+            settings_card(ui, p, "Local activity & search privacy", |ui| {
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.personal_file_search,
+                    true,
+                    "Allow personal filename search",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.show_recent_apps,
+                    false,
+                    "Remember recent applications",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.show_frequent_apps,
+                    false,
+                    "Track frequently used applications this session",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.notification_history,
+                    false,
+                    "Keep notification activity history",
+                );
+                if ui.button("Clear local activity").clicked() {
+                    out.push(Command::ClearLocalActivity);
+                }
+                msg(ui, p, "File indexing reads names and paths, not contents, and uses an in-memory cache. Clearing activity retains pinned apps and backups. Windows maintains its own activity separately.");
+            });
+            settings_card(ui, p, "Privacy policy", |ui| {
+                ui.hyperlink_to("Privacy Policy", "https://desktopui.1chenyip.dev/privacy");
+                ui.hyperlink_to("Terms of Service", "https://desktopui.1chenyip.dev/terms");
+                msg(ui, p, "Issue reporting opens GitHub in your browser. DesktopUI does not automatically upload reports or diagnostics.");
+            });
         }
-    });
-    settings_card(ui, p, "Privacy policy", |ui| {
-        ui.hyperlink_to("Privacy Policy", "https://desktopui.1chenyip.dev/privacy");
-        ui.hyperlink_to("Terms of Service", "https://desktopui.1chenyip.dev/terms");
-        msg(ui, p, "Issue reporting opens GitHub in your browser. DesktopUI does not automatically upload reports or diagnostics.");
-    });
+        catalog::SafetyPage::Diagnostics => {
+            settings_card(ui, p, "Local storage & worker health", |ui| {
+                ui.label(format!(
+                    "Inactive displays: {} · Session: {}",
+                    state.idle_displays,
+                    if state.idle_session { "Idle" } else { "Active" }
+                ));
+                ui.label(format!(
+                    "Icon texture estimate: {:.1} MiB",
+                    state.texture_bytes as f64 / 1048576.0
+                ));
+                ui.label(format!(
+                    "Icon disk cache (last maintenance): {:.1} MiB",
+                    crate::platform::icons::disk_bytes() as f64 / 1048576.0
+                ));
+                ui.label(format!(
+                    "Icon worker: {}",
+                    crate::platform::shell_worker::status(true)
+                ));
+                ui.label(format!(
+                    "Application catalogue worker: {}",
+                    crate::platform::shell_worker::status(false)
+                ));
+                ui.label(if state.settings_pending {
+                    "Settings writer: queued / saving"
+                } else {
+                    "Settings writer: idle"
+                });
+                ui.label(
+                    RichText::new("Disk write protection active")
+                        .strong()
+                        .color(p.accent),
+                );
+                msg(ui, p, "Routine saves are coalesced (5 seconds between normal attempts, up to 12 per minute and 120 per hour). Icon cache writes are limited to 16 per 5 minutes. New taskbar changes have separate limits; emergency restoration is never rate-limited. One final shutdown save is reserved.");
+                if ui.button("Clear icon cache").clicked() {
+                    out.push(Command::ClearIconCache);
+                }
+                msg(ui, p, "Only DesktopUI-owned icon cache files are removed. Visible icons may be recreated immediately.");
+                if ui
+                    .add_enabled(
+                        !state.repair_pending,
+                        Button::new("Repair pinned shortcuts…"),
+                    )
+                    .clicked()
+                {
+                    out.push(Command::RepairPinnedShortcuts);
+                }
+                msg(ui, p, "Only unique matching local executable paths are suggested. Review replacements before applying them.");
+            });
+            settings_card(ui, p, "System compatibility dashboard", |ui| {
+                ui.label(format!(
+                    "Distribution: {}",
+                    if crate::platform::standalone_distribution() {
+                        "Standalone"
+                    } else {
+                        "Packaged"
+                    }
+                ));
+                ui.label(format!(
+                    "Remote session: {}",
+                    if state.remote {
+                        "Detected — conservative rendering"
+                    } else {
+                        "Not detected"
+                    }
+                ));
+                ui.label(format!(
+                    "Memory pressure: {}",
+                    if state.constrained_memory {
+                        "Constrained — smaller caches"
+                    } else {
+                        "Normal / unknown"
+                    }
+                ));
+                ui.label(format!(
+                    "Taskbar recovery journal: {}",
+                    if crate::platform::taskbar::recovery_pending() {
+                        "Present — preserve until restored"
+                    } else {
+                        "No pending recovery detected"
+                    }
+                ));
+                msg(ui, p, "Capability detection is not a guarantee of compatibility. See device and integration results below.");
+            });
+            settings_card(ui, p, "Known issues", |ui| {
+                msg(ui, p, "Airplane mode and Night light may depend on the Windows build. Open the corresponding Windows Settings page when direct controls are unavailable.");
+                msg(ui, p, "Other taskbar customization apps can conflict with Replacement mode. Switch to Floating mode, restore the Windows taskbar, then disable overlapping customizations before retrying. Detection is best effort; an empty report does not prove compatibility.");
+                msg(ui, p, "Launcher indexing is bounded and may omit folders. If search hangs, close the launcher or use File Explorer.");
+                msg(ui, p, "New Windows builds, multi-monitor layouts and sleep/wake require manual compatibility testing.");
+                ui.hyperlink_to(
+                    "Current issue tracker",
+                    "https://github.com/DesktopUI-Team/DesktopUI/issues",
+                );
+            });
+            settings_card(ui, p, "Application exclusions", |ui| {
+                msg(ui, p, "Excluded applications are hidden from the dock and can be excluded from launcher results.");
+                let id = Id::new("exclude-application-path");
+                let mut path = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+                ui.label("Application executable path");
+                ui.add(
+                    TextEdit::singleline(&mut path)
+                        .hint_text(r"C:\Apps\Example.exe")
+                        .char_limit(1024),
+                );
+                let app = PathBuf::from(path.trim());
+                let valid = app.is_absolute()
+                    && app
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                if ui
+                    .add_enabled(
+                        valid && next.app_rules.len() < 128,
+                        Button::new("Exclude application"),
+                    )
+                    .clicked()
+                {
+                    let key = crate::types::key_of(&app);
+                    if let Some(rule) = next
+                        .app_rules
+                        .iter_mut()
+                        .find(|r| crate::types::key_of(&r.app) == key)
+                    {
+                        rule.hidden = true;
+                        rule.hide_from_launcher = true;
+                        rule.restore_window_on_open = false;
+                        rule.accept_files = false;
+                    } else {
+                        next.app_rules.push(crate::settings::AppRule {
+                            app,
+                            hidden: true,
+                            hide_from_launcher: true,
+                            ..Default::default()
+                        });
+                    }
+                    path.clear();
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(id, path));
+                let mut any = false;
+                for rule in next.app_rules.iter_mut().filter(|r| r.hidden) {
+                    any = true;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            rule.app
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        );
+                        if ui.button("Allow again").clicked() {
+                            rule.hidden = false;
+                            rule.hide_from_launcher = false;
+                        }
+                    });
+                }
+                if !any {
+                    msg(ui, p, "No excluded applications.");
+                }
+                if ui.button("Advanced application rules").clicked() {
+                    open_settings_link(ui.ctx(), SettingsTab::Appearance, DesktopPage::AppRules);
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Id::new("setting-anchor"), "Application rules".to_owned())
+                    });
+                }
+            });
+            settings_card(ui, p, "Diagnostic logging", |ui| {
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.diagnostic_logging,
+                    true,
+                    "Keep session diagnostic log",
+                );
+                msg(
+                    ui,
+                    p,
+                    "Only limited local categories are retained. No automatic crash uploads.",
+                );
+            });
+            let open_metrics = ui.ctx().data_mut(|d| {
+                d.get_temp::<String>(Id::new("setting-anchor"))
+                    .is_some_and(|s| s == "Performance dashboard")
+            });
+            let metrics = CollapsingHeader::new("Performance dashboard")
+                .open(open_metrics.then_some(true))
+                .show(ui, |ui| performance(ui, p));
+            anchor(ui, &metrics.header_response, "Performance dashboard");
+            if ui.button("Refresh desktop compatibility scan").clicked() {
+                out.push(Command::RefreshCompatibility);
+            }
+            diagnostics_card(ui, p);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -766,7 +781,11 @@ pub(super) fn issues(ui: &mut Ui, p: Palette) {
     settings_card(ui, p, "Diagnostics and recovery", |ui| {
         msg(ui, p, "Use Privacy & Safety to review local diagnostics and recovery options before sharing a report.");
         if ui.button("Open Privacy & Safety").clicked() {
-            open_settings_link(ui.ctx(), SettingsTab::Privacy, ());
+            open_settings_link(
+                ui.ctx(),
+                SettingsTab::Privacy,
+                catalog::SafetyPage::Diagnostics,
+            );
         }
     });
 }
@@ -800,13 +819,13 @@ struct Entry {
 const INDEX: &[Entry] = &[
     Entry {
         tab: SettingsTab::System,
-        route: "Taskbar Integration",
+        route: "Windows Taskbar Integration",
         label: "Taskbar mode",
         anchor: "Taskbar mode",
     },
     Entry {
         tab: SettingsTab::System,
-        route: "Taskbar Integration",
+        route: "Windows Taskbar Integration",
         label: "Prevent native taskbar edge reveal",
         anchor: "Prevent native taskbar edge reveal",
     },
@@ -854,127 +873,127 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Dock Position & Visibility",
         label: "Auto-hide dock",
         anchor: "Visibility and screen space",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Dock Position & Visibility",
         label: "Fullscreen hide",
         anchor: "Visibility and screen space",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Connected Displays",
         label: "Multi-monitor detection",
         anchor: "Connected displays",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Accessibility",
         label: "Follow Windows animation preference",
         anchor: "Follow Windows animation preference",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Accessibility",
         label: "Always reduce motion",
         anchor: "Always reduce motion",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Accessibility",
         label: "Presentation mode",
         anchor: "Accessibility",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Protection & Recovery",
         label: "Pause desktop integrations",
         anchor: "Protection & recovery",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Protection & Recovery",
         label: "Exit DesktopUI after repeated responsiveness failures",
         anchor: "Exit DesktopUI after repeated responsiveness failures",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Clear icon cache",
         anchor: "Local storage & worker health",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Repair pinned shortcuts",
         anchor: "Local storage & worker health",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Disk write protection",
         anchor: "Local storage & worker health",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Worker health",
         anchor: "Local storage & worker health",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Backups & Preference History",
         label: "Recently changed settings",
         anchor: "Recently changed settings",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Backups & Preference History",
         label: "Reset individual categories",
         anchor: "Reset individual categories",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Privacy & Activity",
         label: "Allow personal filename search",
         anchor: "Allow personal filename search",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Privacy & Activity",
         label: "Clear local activity",
         anchor: "Local activity & search privacy",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "System compatibility dashboard",
         anchor: "System compatibility dashboard",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Known issues",
         anchor: "Known issues",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Accessibility",
         label: "High contrast settings",
         anchor: "High contrast settings",
     },
     Entry {
         tab: SettingsTab::About,
-        route: "System information",
+        route: "System Information",
         label: "System information",
         anchor: "Device information",
     },
     Entry {
         tab: SettingsTab::About,
-        route: "View application details",
+        route: "Application Details",
         label: "Version and build",
         anchor: "Application",
     },
@@ -992,19 +1011,19 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::System,
-        route: "Startup & Maintenance",
+        route: "Startup & Session",
         label: "Startup",
         anchor: "Startup",
     },
     Entry {
         tab: SettingsTab::System,
-        route: "Startup & Maintenance",
+        route: "Startup & Session",
         label: "Privacy & Safety",
         anchor: "Privacy & Safety",
     },
     Entry {
         tab: SettingsTab::System,
-        route: "Startup & Maintenance",
+        route: "Startup & Session",
         label: "Launch when I sign in",
         anchor: "Launch when I sign in",
     },
@@ -1022,13 +1041,13 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Appearance",
+        route: "Layout Presets & Separators",
         label: "Appearance presets",
         anchor: "Appearance presets",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Appearance",
+        route: "Layout Presets & Separators",
         label: "Dock separators",
         anchor: "Dock separators",
     },
@@ -1064,43 +1083,43 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Colors and indicators",
         anchor: "Colors and indicators",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Icon labels and gestures",
         anchor: "Icon labels and gestures",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Icon appearance",
         anchor: "Icon appearance",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Custom app icons",
         anchor: "Custom app icons",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Middle-click opens another instance",
         anchor: "Middle-click opens another instance",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Shift-click opens another instance",
         anchor: "Shift-click opens another instance",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Scroll over app to cycle windows",
         anchor: "Scroll over app to cycle windows",
     },
@@ -1112,13 +1131,13 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Soft icon shadows",
         anchor: "Soft icon shadows",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock & Icons",
+        route: "Icon Appearance & Labels",
         label: "Magnification falloff",
         anchor: "Magnification falloff",
     },
@@ -1214,139 +1233,139 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Window and workspace actions",
         anchor: "Window and workspace actions",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Folder stacks",
         anchor: "Folder stacks",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Pinning and application behavior",
         anchor: "Pinning and application behavior",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Applications and dock items",
         anchor: "Applications and dock items",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Application rules",
         anchor: "Application rules",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Virtual desktops and tray",
         anchor: "Virtual desktops and tray",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Indicators & status",
         anchor: "Indicators & status",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Restore and minimize app windows together",
         anchor: "Restore and minimize app windows together",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Window placement actions",
         anchor: "Window placement actions",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Previous and next virtual desktop in dock menus",
         anchor: "Previous and next virtual desktop in dock menus",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Remember running application order",
         anchor: "Remember running application order",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Minimized window limit",
         anchor: "Minimized window limit",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Minimized window tiles",
         anchor: "Minimized window tiles",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Show Downloads stack",
         anchor: "Show Downloads stack",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Sort folders by",
         anchor: "Sort folders by",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Grid columns",
         anchor: "Grid columns",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Show file-type icons",
         anchor: "Show file-type icons",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Copy dropped files to folder stacks",
         anchor: "Copy dropped files to folder stacks",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Temporary pins (until DesktopUI exits)",
         anchor: "Temporary pins (until DesktopUI exits)",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Undo last unpin from dock menu",
         anchor: "Undo last unpin from dock menu",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Frequently used applications",
         anchor: "Frequently used applications",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Bring compatible app forward when hovering a dropped file",
         anchor: "Bring compatible app forward when hovering a dropped file",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Dock Items & Folders",
         label: "Folder stack layout",
         anchor: "Folder stack layout",
     },
@@ -1394,181 +1413,181 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Dock Position & Visibility",
         label: "Edge spacing",
         anchor: "Edge spacing",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Connected Displays",
         label: "Connected displays",
         anchor: "Connected displays",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Connected Displays",
         label: "Multiple displays",
         anchor: "Multiple displays",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Dock Position & Visibility",
         label: "Visibility and screen space",
         anchor: "Visibility and screen space",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Dock Position & Visibility",
         label: "Screen placement",
         anchor: "Screen placement",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Position & Display",
+        route: "Dock Position & Visibility",
         label: "Dock visibility",
         anchor: "Dock visibility",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Hide this application from the dock",
         anchor: "Application rules",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Separator before app",
         anchor: "Application rules",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Show shortcut in system tray",
         anchor: "Application rules",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Open dropped files with this app",
         anchor: "Application rules",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Exclude from launcher app results",
         anchor: "Application rules",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Dock Items",
+        route: "Application Rules & Status",
         label: "Restore saved position for new windows",
         anchor: "Application rules",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Rendering & Compatibility",
         anchor: "Rendering & Compatibility",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Visibility & displays",
         anchor: "Visibility & displays",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Menu items",
         anchor: "Menu items",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Date & time",
         anchor: "Date & time",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Native rendering engine (Beta)",
         anchor: "Native rendering engine (Beta)",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Enable TopBar",
         anchor: "Enable TopBar",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Show on all configured dock displays",
         anchor: "Show on all configured dock displays",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Stay visible above applications",
         anchor: "Stay visible above applications",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Show over full-screen applications",
         anchor: "Show over full-screen applications",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "File Explorer",
         anchor: "File Explorer",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Media playback",
         anchor: "Media playback",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Internet and Wi-Fi",
         anchor: "Internet and Wi-Fi",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Battery",
         anchor: "Battery",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Search launcher",
         anchor: "Search launcher",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Date",
         anchor: "Date",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Time",
         anchor: "Time",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "24-hour clock",
         anchor: "24-hour clock",
     },
     Entry {
         tab: SettingsTab::Appearance,
-        route: "Topbar",
+        route: "TopBar",
         label: "Show separators",
         anchor: "Show separators",
     },
@@ -1628,151 +1647,151 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "System permissions",
         anchor: "System permissions",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "System modification warnings",
         anchor: "System modification warnings",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Protection & Recovery",
         label: "Protection & recovery",
         anchor: "Protection & recovery",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Backups & Preference History",
         label: "Configuration backups",
         anchor: "Configuration backups",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Application exclusions",
         anchor: "Application exclusions",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Diagnostic logging",
         anchor: "Diagnostic logging",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Protection & Recovery",
         label: "Standalone update recovery",
         anchor: "Standalone update recovery",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Privacy & Activity",
         label: "Privacy policy",
         anchor: "Privacy policy",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Compatibility",
         anchor: "Compatibility",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Diagnostics & support",
         anchor: "Diagnostics & support",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "TopBar integration",
         anchor: "TopBar integration",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "Global keyboard shortcuts",
         anchor: "Global keyboard shortcuts",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "Reserve Windows work area",
         anchor: "Reserve Windows work area",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "Window placement actions",
         anchor: "Window placement actions",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "Startup application actions",
         anchor: "Startup application actions",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "Copy dropped files to folder stacks",
         anchor: "Copy dropped files to folder stacks",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "Focus apps on file drop",
         anchor: "Focus apps on file drop",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Windows Permissions",
         label: "Read notification badges",
         anchor: "Read notification badges",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Protection & Recovery",
         label: "Restore Windows Desktop",
         anchor: "Protection & recovery",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Backups & Preference History",
         label: "Export preferences",
         anchor: "Configuration backups",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Backups & Preference History",
         label: "Import preferences",
         anchor: "Configuration backups",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Backups & Preference History",
         label: "Create backup",
         anchor: "Configuration backups",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Backups & Preference History",
         label: "Restore update backup",
         anchor: "Configuration backups",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Performance dashboard",
         anchor: "Performance dashboard",
     },
     Entry {
         tab: SettingsTab::Privacy,
-        route: "Privacy & Safety",
+        route: "Diagnostics & Maintenance",
         label: "Export diagnostics",
         anchor: "Diagnostics & support",
     },
@@ -1784,7 +1803,7 @@ const INDEX: &[Entry] = &[
     },
     Entry {
         tab: SettingsTab::Updates,
-        route: "Manage update preferences",
+        route: "Update Preferences",
         label: "Update preferences",
         anchor: "Update preferences",
     },

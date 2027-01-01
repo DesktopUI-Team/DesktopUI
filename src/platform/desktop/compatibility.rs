@@ -71,6 +71,11 @@ pub(crate) fn process_name(name: &str) -> Option<&'static str> {
         "start11config.exe" | "start11.exe" | "start11_64.exe" => Some("Start11"),
         "ep_gui.exe" | "ep_setup.exe" => Some("ExplorerPatcher"),
         "windhawk.exe" | "windhawk-engine.exe" => Some("Windhawk (check installed mods)"),
+        "nilesoft.shell.exe" => Some("Nilesoft Shell (check compatibility)"),
+        "startisbackcfg.exe" => Some("StartIsBack"),
+        "rocketdock.exe" => Some("RocketDock"),
+        "objectdock.exe" => Some("ObjectDock"),
+        "mydockfinder.exe" => Some("MyDockFinder"),
         _ => None,
     }
 }
@@ -98,6 +103,9 @@ fn product_name(name: &str) -> Option<&'static str> {
         "start11" | "stardock start11" => Some("Start11"),
         "explorerpatcher" => Some("ExplorerPatcher"),
         "windhawk" => Some("Windhawk (check installed mods)"),
+        "rocketdock" => Some("RocketDock"),
+        "objectdock" => Some("ObjectDock"),
+        "mydockfinder" => Some("MyDockFinder"),
         _ => None,
     }
 }
@@ -208,14 +216,16 @@ fn version_identity(path: &Path) -> Result<Option<&'static str>, ()> {
     let Some(translations) = version_field(block, "\\VarFileInfo\\Translation", false) else {
         return Err(());
     };
-    for translation in translations.chunks_exact(4).take(16) {
+    for translation in translations.as_chunks::<4>().0.iter().take(16) {
         let language = u16::from_le_bytes([translation[0], translation[1]]);
         let codepage = u16::from_le_bytes([translation[2], translation[3]]);
         for key in ["OriginalFilename", "ProductName", "InternalName"] {
             let query = format!("\\StringFileInfo\\{language:04x}{codepage:04x}\\{key}");
             if let Some(value) = version_field(block, &query, true) {
                 let units: Vec<u16> = value
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .take(256)
                     .map(|b| u16::from_le_bytes([b[0], b[1]]))
                     .collect();
@@ -413,6 +423,11 @@ pub(super) fn spawn(bus: Sender<Event>) {
     if let Err(error) = std::thread::Builder::new()
         .name("desktopui-compatibility".into())
         .spawn(move || {
+            // This background compatibility scan is not in the UI response path.
+            // Opt only this worker into Windows power-efficient scheduling.
+            if let Err(error) = super::process_metrics::enable_background_ecoqos() {
+                tracing::debug!("EcoQoS unavailable for compatibility worker: {error}");
+            }
             let mut cache = IdentityCache::new();
             let mut previous_shell = None;
             let mut scanned = None::<Instant>;
@@ -474,6 +489,9 @@ mod tests {
     fn names_require_specific_matches() {
         assert_eq!(process_name("TRANSLUCENTTB.EXE"), Some("TranslucentTB"));
         assert_eq!(process_name("NotTaskbarX.exe"), None);
+        assert_eq!(process_name("RocketDock.EXE"), Some("RocketDock"));
+        assert_eq!(process_name("NotRocketDock.exe"), None);
+        assert_eq!(process_name("StartIsBackCfg.exe"), Some("StartIsBack"));
         assert_eq!(
             module_name("ExplorerPatcher.amd64.dll"),
             Some("ExplorerPatcher")

@@ -56,7 +56,9 @@ fn persist(settings: &Settings) {
 fn shutdown() -> anyhow::Result<()> {
     platform::win_key::stop();
     platform::appbar::unregister();
-    platform::taskbar::restore_with_retry(3)
+    let motion = platform::motion_policy::shutdown();
+    let taskbar = platform::taskbar::restore_with_retry(3);
+    taskbar.and(motion)
 }
 
 /// Validate a dedicated per-user setup destination before replacing files.
@@ -131,6 +133,13 @@ fn validate_install_directory(path: &std::path::Path) -> anyhow::Result<()> {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--application-launch-worker") {
+        let pid = args
+            .get(2)
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| anyhow::anyhow!("Invalid launch worker parent"))?;
+        return platform::shell_worker::serve_launch(pid);
+    }
     if args.get(1).map(String::as_str) == Some("--read-only-shell-worker") {
         let pid = args
             .get(2)
@@ -148,7 +157,7 @@ fn main() -> anyhow::Result<()> {
             .get(2)
             .and_then(|p| p.parse::<u32>().ok())
             .ok_or_else(|| anyhow::anyhow!("--watch-taskbar requires a numeric process id"))?;
-        platform::taskbar::watch_parent(pid);
+        platform::taskbar::watch_parent(pid, has_flag("--health-pipe"));
         return Ok(());
     }
     if has_flag("--startup-enabled") {
@@ -184,7 +193,9 @@ fn main() -> anyhow::Result<()> {
     }
     if has_flag("--restore-taskbar") {
         if acquire_instance(30) {
-            return platform::taskbar::restore_with_retry(3);
+            let motion = platform::motion_policy::recover();
+            let taskbar = platform::taskbar::restore_with_retry(3);
+            return taskbar.and(motion);
         }
         anyhow::bail!("Close DesktopUI before restoring the Windows taskbar");
     }
@@ -206,6 +217,11 @@ fn main() -> anyhow::Result<()> {
         // the previous instance's watchdog completing taskbar restoration.
         tracing::info!("Another DesktopUI instance owns the desktop");
         return Ok(());
+    }
+    // Recover the independent temporary animation lease even if Explorer is
+    // not ready. A stale journal from a different logon cannot change settings.
+    if let Err(error) = platform::motion_policy::recover() {
+        tracing::warn!("Windows animation recovery pending: {error}");
     }
     // Maintenance registration failures are not failed UI startups.
     platform::maintenance::register()?;
@@ -233,6 +249,9 @@ fn main() -> anyhow::Result<()> {
             .name("desktopui-panic-restore".into())
             .spawn(|| {
                 platform::appbar::unregister();
+                if let Err(error) = platform::motion_policy::shutdown() {
+                    tracing::warn!("Panic window animation recovery pending: {error}");
+                }
                 if let Err(error) = platform::taskbar::restore_with_retry(3) {
                     tracing::warn!("Panic taskbar recovery incomplete: {error}");
                 }
@@ -411,7 +430,7 @@ fn main() -> anyhow::Result<()> {
         startup_health::clean_exit();
     }
     if let Err(error) = &restored {
-        tracing::warn!("Taskbar recovery remains pending: {error}");
+        tracing::warn!("Desktop recovery remains pending: {error}");
     }
     if let Some(watcher) = theme_watcher {
         watcher.stop();
