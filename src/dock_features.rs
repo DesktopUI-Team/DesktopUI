@@ -698,6 +698,7 @@ pub fn ease_arrival(t: f32) -> f32 {
 
 /// One frame of a window gliding between its place on screen (`t` = 0) and its
 /// dock icon (`t` = 1): the rectangle as left, top, right, bottom, and opacity.
+#[cfg(test)]
 pub fn glide(place: [f32; 4], icon: [f32; 4], t: f32) -> ([f32; 4], f32) {
     let t = t.clamp(0.0, 1.0);
     let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);

@@ -639,6 +639,8 @@ mod cache_tests {
         assert!(decode_icon(&stamp, &data[..30]).is_none());
         data[CACHE_HEADER] = 0;
         assert!(decode_icon(&stamp, &data).is_none());
-        assert!(encode_icon(&stamp, [129, 1], &[0; 516]).is_none());
+        let oversized = MAX_EDGE + 1;
+        let payload = vec![0; oversized * 4];
+        assert!(encode_icon(&stamp, [oversized, 1], &payload).is_none());
     }
 }

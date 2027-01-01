@@ -483,12 +483,6 @@ pub fn foreground_bounds(own: HWND) -> Option<(RECT, bool, bool)> {
     Some((bounds, zoomed, borderless))
 }
 
-/// The foreground window as an opaque handle.
-pub fn foreground_handle() -> isize {
-    // SAFETY: takes no arguments and only reads window-manager state.
-    unsafe { GetForegroundWindow().0 as isize }
-}
-
 pub fn window_bounds(h: HWND, own: HWND) -> Option<(RECT, bool)> {
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -1628,11 +1622,6 @@ pub struct WindowMotion {
 }
 
 impl WindowMotion {
-    /// Enough for "minimize all" without filling the screen with pictures.
-    const MOST: usize = 6;
-    /// Keep the finished picture until the restored window has painted.
-    const HOLD: f32 = 0.09;
-
     fn create() -> Option<HWND> {
         use windows::{core::w, Win32::System::LibraryLoader::GetModuleHandleW};
         static CLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1668,14 +1657,7 @@ impl WindowMotion {
                 instance,
                 None,
             )
-            .ok()?;
-            // Black pixels are see-through, so only the pictures show.
-            enable_transparency(h);
-            if SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA).is_err() {
-                let _ = DestroyWindow(h);
-                return None;
-            }
-            Some(h)
+            .ok()
         }
     }
 

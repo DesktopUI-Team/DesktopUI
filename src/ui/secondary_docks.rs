@@ -218,7 +218,6 @@ pub(super) struct SecondaryPanel {
     region: Option<(HWND, crate::geometry::HitRegion)>,
     /// As `panel_offset` and `panel_drag` on the main display.
     offset: Vec2,
-    drag: Option<Vec2>,
 }
 
 impl SecondaryPanel {
@@ -336,6 +335,7 @@ fn viewport_builder(title: &str, r: RECT, scale: f32) -> ViewportBuilder {
 
 // The TopBar popup must retain per-pixel alpha too: an opaque HWND hides
 // the separate native backdrop even when egui paints translucent colours.
+#[cfg(test)]
 fn panel_viewport_builder(title: &str, r: RECT, scale: f32, topbar: bool) -> ViewportBuilder {
     let builder = viewport_builder(title, r, scale).with_active(!topbar);
     if topbar {
@@ -1759,7 +1759,10 @@ impl DockApp {
                         key: &items[*index].key,
                         name: &items[*index].name,
                         artwork: self.preview_art.get(
-                            items[*index].custom_artwork_key.as_ref().unwrap_or(&items[*index].artwork_key),
+                            items[*index]
+                                .custom_artwork_key
+                                .as_ref()
+                                .unwrap_or(&items[*index].artwork_key),
                         ),
                         windows: if overview_key.as_deref() == Some(items[*index].key.as_str())
                             && !overview_windows.is_empty()
@@ -1866,7 +1869,6 @@ impl DockApp {
             topbar_foreground: None,
             region: None,
             offset: Vec2::ZERO,
-            drag: None,
         });
     }
 
@@ -1984,7 +1986,7 @@ impl DockApp {
             ),
             _ => (controls::WIDTH, controls::DETAIL_HEIGHT),
         };
-        let layout = if panel.hub {
+        let docked = if panel.hub {
             // Keep one fixed-size viewport; reveal its region from the center.
             // Do not resize/recreate the GL surface on each spring tick.
             let width = w.min((screen.width() - 16.0).max(1.0));
@@ -2001,7 +2003,11 @@ impl DockApp {
         } else {
             crate::geometry::dock_popup(screen, anchor, None, w, h)
         };
-        let layout = crate::geometry::moved_popup(screen, anchor, docked, panel.offset);
+        let layout = if panel.hub {
+            docked
+        } else {
+            crate::geometry::moved_popup(screen, anchor, docked, panel.offset)
+        };
         let place = physical_rect(layout, work, scale);
         let title = if panel.topbar {
             format!("DesktopUI TopBar panel {}", panel.device)
@@ -2195,7 +2201,6 @@ impl DockApp {
                                 &self.icons,
                                 &self.badge_history,
                                 self.settings.do_not_disturb,
-                                false,
                                 self.animation_enabled(),
                                 (self.settings.update_notifications && !self.safe_mode)
                                     .then_some(&self.update),

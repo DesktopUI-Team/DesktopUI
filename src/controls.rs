@@ -1806,13 +1806,20 @@ fn paint_media_strip(
     song_swap: Option<(&HubSongTransition, f32)>,
 ) -> Option<MediaStripAction> {
     use crate::platform::media::Action;
-    let layout = if popup {
+    let mut layout = if popup {
         MediaLayout::with_artwork(
             rect.shrink2(vec2(6., 4.)),
             if custom_palette.is_some() { 60.0 } else { 48.0 },
         )?
     } else {
         MediaLayout::new(rect)?
+    };
+    // Allocate a separate video action before laying out the title and artist.
+    // Only browser video sessions in the dock can use picture-in-picture.
+    let pip_area = if !popup && media.pip_browser().is_some() {
+        layout.reserve_pip(rect)
+    } else {
+        None
     };
     let palette = custom_palette.unwrap_or_else(|| {
         if popup {
@@ -1822,9 +1829,9 @@ fn paint_media_strip(
         }
     });
     let mut child = sub_ui(ui, rect);
-    let painter = child.painter();
+    let painter = child.painter().clone();
     if popup {
-        quick_module(painter, rect, palette);
+        quick_module(&painter, rect, palette);
     } else {
         let radius = (rect.height() * 0.5).min(10.0);
         painter.rect_filled(rect, radius, glass_tile(light));
@@ -1978,7 +1985,7 @@ fn paint_media_strip(
     // handled by DockApp and must never activate the media application.
     // For a video the picture has its own action, so only the text opens the app.
     let picture_in_picture = pip_area.is_some_and(|area| {
-        painter.rect_stroke(area.shrink(3.0), 2.0, Stroke::new(1.0, palette.text));
+        painter.rect_stroke(area.shrink(3.0), 2.0, Stroke::new(1.0_f32, palette.text));
         painter.rect_filled(
             Rect::from_min_size(area.center(), vec2(5.0, 4.0)),
             1.0,
@@ -1991,7 +1998,7 @@ fn paint_media_strip(
             child.painter().rect_stroke(
                 area.expand(1.0),
                 7.0,
-                Stroke::new(1.5, palette.text.gamma_multiply(0.55)),
+                Stroke::new(1.5_f32, palette.text.gamma_multiply(0.55)),
             );
         }
         let clicked = response.clicked();
@@ -2199,6 +2206,12 @@ impl QuickLayout {
             vec2(self.w, QUICK_MEDIA_HEIGHT - Self::SLIDER_GAP),
         )
     }
+}
+
+/// Shared neutral highlight for translucent surfaces. Clamp before converting
+/// so caller-provided animation and material values cannot overflow the alpha.
+fn veil(alpha: f32) -> Color32 {
+    Color32::from_white_alpha(alpha.round().clamp(0.0, 255.0) as u8)
 }
 
 fn quick_palette(light: bool) -> Palette {
@@ -4563,13 +4576,6 @@ fn diagnostics_card(ui: &mut Ui, p: Palette) {
             msg(ui, p, &status);
         }
     });
-}
-
-/// What the user chose in the welcome window this frame.
-pub(crate) struct WelcomeAction {
-    pub done: bool,
-    pub open_settings: bool,
-    pub import_pins: bool,
 }
 
 pub(crate) fn welcome_window(
@@ -6998,7 +7004,11 @@ pub(crate) fn paced_fraction(
     let target = if active { 1.0_f32 } else { 0.0_f32 };
     let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
     let from = ctx.data(|d| d.get_temp::<f32>(id).unwrap_or(target));
-    let mut next = if animate { from + (target - from) * (1.0 - (-dt * 25.0).exp()) } else { target };
+    let mut next = if animate {
+        from + (target - from) * (1.0 - (-dt * 25.0).exp())
+    } else {
+        target
+    };
     if (next - target).abs() < 0.01 {
         next = target;
     } else {
@@ -7013,8 +7023,16 @@ pub(crate) fn widgets_icon(p: &Painter, rect: Rect, color: Color32, alpha: f32) 
     let size = rect.width().min(rect.height()).min(28.0) / 24.0;
     let center = rect.center();
     let stroke = Stroke::new((1.5 * size).max(0.7), color.gamma_multiply(alpha));
-    for (x, y, w, h) in [(-10.0, -9.0, 9.0, 18.0), (1.0, -9.0, 9.0, 8.0), (1.0, 1.0, 9.0, 8.0)] {
-        p.rect_stroke(Rect::from_min_size(center + vec2(x, y) * size, vec2(w, h) * size), 2.0 * size, stroke);
+    for (x, y, w, h) in [
+        (-10.0, -9.0, 9.0, 18.0),
+        (1.0, -9.0, 9.0, 8.0),
+        (1.0, 1.0, 9.0, 8.0),
+    ] {
+        p.rect_stroke(
+            Rect::from_min_size(center + vec2(x, y) * size, vec2(w, h) * size),
+            2.0 * size,
+            stroke,
+        );
     }
 }
 
@@ -7022,8 +7040,14 @@ pub(crate) fn widgets_icon(p: &Painter, rect: Rect, color: Color32, alpha: f32) 
 pub(crate) fn task_view_icon(p: &Painter, rect: Rect, color: Color32, alpha: f32) {
     let size = rect.width().min(rect.height());
     let stroke = Stroke::new((size * 0.045).max(0.7), color.gamma_multiply(alpha));
-    let back = Rect::from_center_size(rect.center() + vec2(size * 0.11, -size * 0.10), vec2(size * 0.49, size * 0.40));
-    let front = Rect::from_center_size(rect.center() + vec2(-size * 0.10, size * 0.10), vec2(size * 0.49, size * 0.40));
+    let back = Rect::from_center_size(
+        rect.center() + vec2(size * 0.11, -size * 0.10),
+        vec2(size * 0.49, size * 0.40),
+    );
+    let front = Rect::from_center_size(
+        rect.center() + vec2(-size * 0.10, size * 0.10),
+        vec2(size * 0.49, size * 0.40),
+    );
     p.rect_stroke(back, size * 0.06, stroke);
     p.rect_stroke(front, size * 0.06, stroke);
 }
@@ -7151,14 +7175,6 @@ fn settings_artwork_follows_theme() {
         dark_bytes,
         include_bytes!(concat!(env!("OUT_DIR"), "/DesktopUI-White.ico")).as_slice()
     );
-}
-
-/// The DesktopUI logo, with the settings artwork as fallback.
-fn app_logo(p: &Painter, rect: Rect, light: bool, shape: IconShape) {
-    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/DesktopUI.ico"));
-    if !paint_embedded(p, rect, "desktopui-logo", bytes, true, 1.0) {
-        settings_app_icon(p, rect, light, shape);
-    }
 }
 
 /// The mark on a round window button: a cross, a line, or two corners that
@@ -9486,7 +9502,10 @@ mod tests {
             layout.tile_rect(1, 0).left_center() + vec2(40., 0.),
             |events| simulate_quick(&ctx, events, &mut commands, false),
         );
-        assert!(matches!(commands.as_slice(), [Command::Bluetooth(false)]));
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::View(Page::Bluetooth)]
+        ));
         commands.clear();
         click(layout.leading_button(1).center(), |events| {
             simulate_quick(&ctx, events, &mut commands, false)

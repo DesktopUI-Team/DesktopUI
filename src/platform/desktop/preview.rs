@@ -1454,9 +1454,7 @@ impl Preview {
                     scale,
                     target.edge,
                 )
-                .is_some_and(|layout| {
-                    self.show(dock, target, target.windows.to_vec(), layout, 0)
-                });
+                .is_some_and(|layout| self.show(dock, target, target.windows.to_vec(), layout, 0));
                 if opened {
                     self.explicit_group = Some(key.clone());
                     self.last_inside = now;

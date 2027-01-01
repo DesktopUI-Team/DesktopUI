@@ -629,6 +629,14 @@ fn spawn_artwork_worker(events: Sender<Msg>) -> Option<SyncSender<ArtworkRequest
     Some(tx)
 }
 
+/// One bounded browser-tab lookup per media source and track title.
+struct TabCache {
+    key: (String, String),
+    tab: Option<String>,
+    at: Instant,
+    tries: u8,
+}
+
 struct Worker {
     tab: Option<TabCache>,
     manager: Manager,
@@ -976,6 +984,7 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>, mut out: Outbox) {
 
     let artwork_tx = spawn_artwork_worker(tx.clone());
     let mut worker = Worker {
+        tab: None,
         manager,
         tx,
         subs: HashMap::new(),

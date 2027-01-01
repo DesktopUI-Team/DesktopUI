@@ -253,12 +253,17 @@ impl DockLayout {
         // Room for antialiasing and the highlight behind an open panel's icon.
         const MARGIN: f32 = 2.0;
         let panel = self.panel.expand(1.0);
-        [self.start, self.widgets, self.settings_app, self.calendar_app]
-            .into_iter()
-            .chain(self.items.iter().map(|item| item.rect))
-            .filter(|rect| rect.is_positive())
-            .map(|rect| rect.expand(MARGIN))
-            .filter(move |rect| !panel.contains_rect(*rect))
+        [
+            self.start,
+            self.widgets,
+            self.settings_app,
+            self.calendar_app,
+        ]
+        .into_iter()
+        .chain(self.items.iter().map(|item| item.rect))
+        .filter(|rect| rect.is_positive())
+        .map(|rect| rect.expand(MARGIN))
+        .filter(move |rect| !panel.contains_rect(*rect))
     }
 }
 
@@ -3493,12 +3498,19 @@ impl DockApp {
         let bounds_left = start.right() + self.widgets_w() + 3.0;
         let utility_end = status.left() - 9.0;
         let slot = slot_size + self.settings.icon_spacing;
-        let fits = ((utility_end - bounds_left - if self.items.is_empty() { 0.0 } else { slot }) / slot)
-            .floor().clamp(0.0, 2.0) as usize;
+        let fits = ((utility_end - bounds_left - if self.items.is_empty() { 0.0 } else { slot })
+            / slot)
+            .floor()
+            .clamp(0.0, 2.0) as usize;
         let show_settings = self.dock_settings_visible() && fits > 0;
         let show_calendar = self.calendar_open && fits > usize::from(show_settings);
         let (utility_left, settings_app, calendar_app) = crate::geometry::dock_utilities(
-            panel, utility_end, base, self.settings.icon_spacing, show_settings, show_calendar,
+            panel,
+            utility_end,
+            base,
+            self.settings.icon_spacing,
+            show_settings,
+            show_calendar,
         );
         let range = self.visible_range();
         let sigma = self.pitch() * self.settings.magnification_radius;
@@ -3541,7 +3553,11 @@ impl DockApp {
         let bounds_right = media_right - media_width;
         let midpoint = (bounds_left + bounds_right) / 2.0;
         let available = (bounds_right - bounds_left).max(0.0);
-        let compression = if slot_total > 0.0 { (available / slot_total).min(1.0) } else { 1.0 };
+        let compression = if slot_total > 0.0 {
+            (available / slot_total).min(1.0)
+        } else {
+            1.0
+        };
         let slot_total = slot_total * compression;
         let mut x = midpoint - slot_total / 2.0;
         let mut slots = Vec::with_capacity(range.len());
@@ -3567,7 +3583,12 @@ impl DockApp {
             } else {
                 1.0
             };
-            slots.push((i, slot, base * presence * compression, base * (sc - 1.0) * presence * compression));
+            slots.push((
+                i,
+                slot,
+                base * presence * compression,
+                base * (sc - 1.0) * presence * compression,
+            ));
             x += slot;
         }
         let extra: f32 = slots.iter().map(|s| s.3).sum();
@@ -4883,28 +4904,6 @@ impl DockApp {
         } else {
             fallback
         }
-    }
-
-    /// Smooth an icon's position between frames. Every dock icon uses this.
-    fn glide_icon(&self, ctx: &Context, id: Id, rect: Rect) -> Rect {
-        let target = rect.center();
-        let previous = ctx.data_mut(|d| d.get_temp::<Pos2>(id).unwrap_or(target));
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-        // Follow the pointer closely while magnified; glide when icons
-        // are added, removed or reordered.
-        let rate = 16.0 + 110.0 * self.hover.v.clamp(0.0, 1.0);
-        let blend = 1.0
-            - (-dt
-                * rate
-                * self.settings.animation_profile.speed()
-                * self.settings.animation_speed)
-                .exp();
-        let center = previous + (target - previous) * blend;
-        if center.distance(target) > 0.4 {
-            ctx.request_repaint_after(self.animation_interval());
-        }
-        ctx.data_mut(|d| d.insert_temp(id, center));
-        Rect::from_center_size(center, rect.size())
     }
 
     fn paint_icon(&self, p: &Painter, it: &AnimItem, rect: Rect, alpha: f32, fg: Color32) {
@@ -8188,7 +8187,11 @@ impl DockApp {
             .map(|(item, layout)| preview::Target {
                 key: &item.key,
                 name: &item.name,
-                artwork: self.preview_art.get(item.custom_artwork_key.as_ref().unwrap_or(&item.artwork_key)),
+                artwork: self.preview_art.get(
+                    item.custom_artwork_key
+                        .as_ref()
+                        .unwrap_or(&item.artwork_key),
+                ),
                 windows: if overview_key.as_deref() == Some(item.key.as_str())
                     && !overview_windows.is_empty()
                 {
@@ -9775,14 +9778,31 @@ impl eframe::App for DockApp {
             // Move the complete layout and clip it to its own monitor. Do not
             // translate only the artwork and leave interactive hitboxes behind.
             let offset = match self.settings.dock_edge {
-                DockEdge::Bottom => vec2(0.0, (screen.bottom() - lay.panel.top() + self.head()) * amount),
-                DockEdge::Top => vec2(0.0, -(lay.panel.bottom() - screen.top() + self.head()) * amount),
-                DockEdge::Left => vec2(-(lay.panel.right() - screen.left() + self.head()) * amount, 0.0),
-                DockEdge::Right => vec2((screen.right() - lay.panel.left() + self.head()) * amount, 0.0),
+                DockEdge::Bottom => vec2(
+                    0.0,
+                    (screen.bottom() - lay.panel.top() + self.head()) * amount,
+                ),
+                DockEdge::Top => vec2(
+                    0.0,
+                    -(lay.panel.bottom() - screen.top() + self.head()) * amount,
+                ),
+                DockEdge::Left => vec2(
+                    -(lay.panel.right() - screen.left() + self.head()) * amount,
+                    0.0,
+                ),
+                DockEdge::Right => vec2(
+                    (screen.right() - lay.panel.left() + self.head()) * amount,
+                    0.0,
+                ),
             };
             for rect in [
-                &mut lay.panel, &mut lay.status, &mut lay.start,
-                &mut lay.settings_app, &mut lay.calendar_app, &mut lay.widgets, &mut lay.media,
+                &mut lay.panel,
+                &mut lay.status,
+                &mut lay.start,
+                &mut lay.settings_app,
+                &mut lay.calendar_app,
+                &mut lay.widgets,
+                &mut lay.media,
             ] {
                 if rect.is_positive() {
                     *rect = rect.translate(offset);
@@ -10104,7 +10124,13 @@ mod dock_layout_tests {
         lay.calendar_app = icon(320.0, 65.0);
         lay.items[0].rect = icon(240.0, 65.0);
         let shown: Vec<Rect> = lay.icon_overhangs().collect();
-        for rect in [lay.start, lay.widgets, lay.settings_app, lay.calendar_app, lay.items[0].rect] {
+        for rect in [
+            lay.start,
+            lay.widgets,
+            lay.settings_app,
+            lay.calendar_app,
+            lay.items[0].rect,
+        ] {
             assert!(shown.iter().any(|r| r.contains_rect(rect)), "{rect:?}");
         }
     }

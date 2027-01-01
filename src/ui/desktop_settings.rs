@@ -265,20 +265,23 @@ pub(super) fn dock_appearance_preview(ui: &mut Ui, p: Palette, settings: &Settin
         let [r, g, b] = dock_base_rgb(light, settings.dock_style);
         Color32::from_rgb(r, g, b)
     };
+    let studio = settings.dock_style == DockStyle::Modern;
+    // Keep the preview's opacity calculation consistent with the real dock.
+    // glass_alpha already includes settings.opacity; do not multiply twice.
     let alpha = if settings.effective_glass() {
         crate::dock_features::glass_alpha(
             settings.opacity,
             settings.glass_transparency,
             settings.dock_glass_blur && !settings.low_resource_mode,
         )
-    } else {
-        2.55
-    };
-    let studio = settings.dock_style == DockStyle::Modern;
-    let alpha = if studio && !settings.effective_glass() {
+        .round()
+        .clamp(0.0, 255.0) as u8
+    } else if studio {
         studio_tint_alpha(settings.opacity)
     } else {
-        (f32::from(settings.opacity) * opacity_factor).round() as u8
+        (f32::from(settings.opacity) * 2.55)
+            .round()
+            .clamp(0.0, 255.0) as u8
     };
     if studio {
         paint_studio_dock(
