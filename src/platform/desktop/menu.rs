@@ -575,6 +575,7 @@ pub enum Glyph {
     Unpin,
     Folder,
     Info,
+    #[allow(dead_code)]
     Close,
     Lock,
     Sleep,

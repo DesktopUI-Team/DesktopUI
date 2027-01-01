@@ -1,7 +1,7 @@
 //! Window/click target geometry is deliberately independent of appearance preferences.
 //! Compact native canvas sized for the entire animation envelope; slider
 //! changes cannot shift the native window or the frozen popup.
-use eframe::egui::{pos2, vec2, Rect, Vec2};
+use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 /// Position is normalized over the free travel of the actual dock rectangle.
 /// 0/1 are the safe left/right or top/bottom edges; 0.5 centers it.
 pub fn dock_rect(screen: Rect, size: Vec2, x: f32, y: f32) -> Rect {
@@ -92,6 +92,9 @@ pub fn nearest_edge(screen: Rect, p: eframe::egui::Pos2) -> crate::settings::Doc
     .unwrap_or(Bottom)
 }
 
+/// Space between the dock and a panel opened from it.
+pub const POPUP_GAP: f32 = 10.0;
+
 pub fn side_popup(screen: Rect, anchor: Rect, left_dock: bool, width: f32, height: f32) -> Rect {
     let top = (anchor.center().y - height / 2.0).clamp(
         screen.top() + 4.0,
@@ -99,13 +102,53 @@ pub fn side_popup(screen: Rect, anchor: Rect, left_dock: bool, width: f32, heigh
     );
     let h = height.min((screen.bottom() - top - 4.0).max(1.0));
     let (left, right) = if left_dock {
-        let l = (anchor.right() + 12.0).min(screen.right() - 5.0);
+        let l = (anchor.right() + POPUP_GAP).min(screen.right() - 5.0);
         (l, (l + width).min(screen.right() - 4.0))
     } else {
-        let r = (anchor.left() - 12.0).max(screen.left() + 5.0);
+        let r = (anchor.left() - POPUP_GAP).max(screen.left() + 5.0);
         ((r - width).max(screen.left() + 4.0), r)
     };
     Rect::from_min_max(pos2(left, top), pos2(right, top + h))
+}
+
+/// Where a panel ends up after the user dragged it by `offset`: always whole on
+/// the screen, and beside the dock instead of on top of it.
+pub fn moved_popup(screen: Rect, dock: Rect, base: Rect, offset: Vec2) -> Rect {
+    if offset == Vec2::ZERO {
+        return base;
+    }
+    let area = screen.shrink(4.0);
+    let at = |min: Pos2| {
+        Rect::from_min_size(
+            pos2(
+                min.x
+                    .clamp(area.left(), (area.right() - base.width()).max(area.left())),
+                min.y
+                    .clamp(area.top(), (area.bottom() - base.height()).max(area.top())),
+            ),
+            base.size(),
+        )
+    };
+    let moved = at(base.min + offset);
+    let keep = dock.expand(POPUP_GAP);
+    let clear = |r: &Rect| !r.shrink(0.5).intersects(keep);
+    if clear(&moved) {
+        return moved;
+    }
+    [
+        pos2(moved.left(), keep.top() - moved.height()),
+        pos2(moved.left(), keep.bottom()),
+        pos2(keep.left() - moved.width(), moved.top()),
+        pos2(keep.right(), moved.top()),
+    ]
+    .into_iter()
+    .map(at)
+    .filter(clear)
+    .min_by(|a, b| {
+        let distance = |r: &Rect| r.min.distance(moved.min);
+        distance(a).total_cmp(&distance(b))
+    })
+    .unwrap_or(base)
 }
 
 /// Place a fixed-size flyout above or below a frozen dock anchor, fitting it
@@ -116,9 +159,8 @@ pub fn dock_popup(screen: Rect, anchor: Rect, x: Option<f32>, width: f32, height
         screen.left() + 8.,
         (screen.right() - w - 8.).max(screen.left() + 8.),
     );
-    // Reserve upward room for changes in icon size while a settings page is open.
-    let above = (anchor.top() - 16.).max(screen.top() + 4.);
-    let below = (anchor.bottom() + 16.).min(screen.bottom() - 4.);
+    let above = (anchor.top() - POPUP_GAP).max(screen.top() + 4.);
+    let below = (anchor.bottom() + POPUP_GAP).min(screen.bottom() - 4.);
     let above_space = (above - screen.top() - 4.).max(0.);
     let below_space = (screen.bottom() - 4. - below).max(0.);
     if above_space >= height || above_space >= below_space {
@@ -192,6 +234,64 @@ pub fn pixel_rect_unclipped(
         hi(rect.right() - origin.x),
         hi(rect.bottom() - origin.y),
     )
+}
+
+/// Shared primary-dock utility reservation. The trailing edge is outside
+/// the app/media area; hidden shortcuts consume no space.
+pub fn dock_utility_span(icon: f32, gap: f32, settings: bool, calendar: bool) -> f32 {
+    (icon + gap) * (u8::from(settings) + u8::from(calendar)) as f32
+}
+
+pub fn dock_utilities(
+    panel: Rect,
+    right: f32,
+    icon: f32,
+    gap: f32,
+    settings: bool,
+    calendar: bool,
+) -> (f32, Rect, Rect) {
+    let left = right - dock_utility_span(icon, gap, settings, calendar);
+    let rect_at = |index: u8| {
+        Rect::from_min_size(
+            pos2(
+                left + f32::from(index) * (icon + gap),
+                panel.bottom() - 9.0 - icon,
+            ),
+            Vec2::splat(icon),
+        )
+    };
+    (
+        left,
+        if settings { rect_at(0) } else { Rect::NOTHING },
+        if calendar {
+            rect_at(u8::from(settings))
+        } else {
+            Rect::NOTHING
+        },
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn utility_reservation_respects_visibility_and_never_overlaps() {
+    let panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 64.0));
+    for settings in [false, true] {
+        for calendar in [false, true] {
+            let (left, gear, cal) = dock_utilities(panel, 450.0, 48.0, 6.0, settings, calendar);
+            assert_eq!(
+                450.0 - left,
+                dock_utility_span(48.0, 6.0, settings, calendar)
+            );
+            assert_eq!(gear.is_positive(), settings);
+            assert_eq!(cal.is_positive(), calendar);
+            for r in [gear, cal].into_iter().filter(|r| r.is_positive()) {
+                assert!(r.left() >= left && r.right() <= 450.0 && panel.contains_rect(r));
+            }
+            if settings && calendar {
+                assert!(gear.right() < cal.left());
+            }
+        }
+    }
 }
 
 /// The maximum radius is half the shorter dimension. Changing roundness
@@ -377,6 +477,23 @@ mod position_tests {
         }
     }
 
+    #[test]
+    fn dragged_popups_stay_on_screen_and_off_the_dock() {
+        let screen = Rect::from_min_size(pos2(-1920., 40.), vec2(1920., 1040.));
+        for (x, y) in [(0.5, 1.0), (0.5, 0.0), (0.0, 0.5), (1.0, 0.5), (0.6, 0.4)] {
+            let dock = dock_rect(screen, vec2(600., 60.), x, y);
+            let base = dock_popup(screen, dock, None, 366., 443.);
+            assert_eq!(moved_popup(screen, dock, base, Vec2::ZERO), base);
+            for dx in (-2400..=2400).step_by(150) {
+                for dy in (-1400..=1400).step_by(100) {
+                    let r = moved_popup(screen, dock, base, vec2(dx as f32, dy as f32));
+                    assert!(screen.contains_rect(r), "{r:?}");
+                    assert!(!dock.intersects(r), "{dock:?} {r:?}");
+                    assert!((r.size() - base.size()).length() < 0.01);
+                }
+            }
+        }
+    }
     #[test]
     fn popups_flip_below_a_top_dock_and_above_bottom_dock() {
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(1000., 800.));

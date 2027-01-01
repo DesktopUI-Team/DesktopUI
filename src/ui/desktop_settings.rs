@@ -19,6 +19,31 @@ pub(super) fn reset_appearance(next: &mut Settings) {
     next.top_bar_date = d.top_bar_date;
     next.top_bar_all_displays = d.top_bar_all_displays;
     next.top_bar_fullscreen = d.top_bar_fullscreen;
+    next.notch_idle_width = d.notch_idle_width;
+    next.notch_height = d.notch_height;
+    next.notch_music_expansion = d.notch_music_expansion;
+    next.notch_hover_expand = d.notch_hover_expand;
+    next.notch_motion = d.notch_motion;
+    next.notch_speed = d.notch_speed;
+    next.notch_background = d.notch_background;
+    next.notch_accent = d.notch_accent;
+    next.notch_opacity = d.notch_opacity;
+    next.notch_blur = d.notch_blur;
+    next.notch_idle = d.notch_idle;
+    next.notch_charging = d.notch_charging;
+    next.notch_timer = d.notch_timer;
+    next.notch_volume = d.notch_volume;
+    next.notch_artwork = d.notch_artwork;
+    next.notch_artist = d.notch_artist;
+    next.notch_pause_button = d.notch_pause_button;
+    next.hub_tile_order = d.hub_tile_order.clone();
+    next.hub_hidden_tiles = d.hub_hidden_tiles.clone();
+    next.hub_opacity = d.hub_opacity;
+    next.hub_blur = d.hub_blur;
+    next.hub_match_notch = d.hub_match_notch;
+    next.hub_background = d.hub_background;
+    next.hub_tile = d.hub_tile;
+    next.hub_accent = d.hub_accent;
     next.icon_size = d.icon_size;
     next.icon_shape = d.icon_shape;
     next.dock_size = d.dock_size;
@@ -98,6 +123,8 @@ pub(super) fn reset_appearance(next: &mut Settings) {
     next.liquid_glass = d.liquid_glass;
     next.control_center_blur = d.control_center_blur;
     next.dock_style = d.dock_style;
+    next.dock_show_settings_app = d.dock_show_settings_app;
+    next.dock_window_counts = d.dock_window_counts;
     next.classic_reflections = d.classic_reflections;
     next.launch_bounce = d.launch_bounce;
     next.live_previews = d.live_previews;
@@ -115,6 +142,7 @@ pub(super) fn reset_appearance(next: &mut Settings) {
     next.adaptive_glass = d.adaptive_glass;
     next.custom_tint = d.custom_tint;
     next.tint = d.tint;
+    next.tint_control_center = d.tint_control_center;
     next.indicator_style = d.indicator_style;
     next.animation_speed = d.animation_speed;
     next.animation_profile = d.animation_profile;
@@ -133,6 +161,8 @@ pub(super) fn reset_appearance(next: &mut Settings) {
     next.application_overview = d.application_overview;
     next.double_click_minimize = d.double_click_minimize;
     next.minimize_feedback = d.minimize_feedback;
+    next.window_motion_style = d.window_motion_style;
+    next.replace_native_window_animation = d.replace_native_window_animation;
     next.quick_calculator = d.quick_calculator;
     next.quick_commands = d.quick_commands;
     next.recent_documents = d.recent_documents;
@@ -232,25 +262,53 @@ pub(super) fn dock_appearance_preview(ui: &mut Ui, p: Palette, settings: &Settin
         let [r, g, b] = crate::dock_features::glass_base(light);
         Color32::from_rgb(r, g, b)
     } else {
-        palette.panel
+        let [r, g, b] = dock_base_rgb(light, settings.dock_style);
+        Color32::from_rgb(r, g, b)
     };
+    let studio = settings.dock_style == DockStyle::Modern;
+    // Keep the preview's opacity calculation consistent with the real dock.
+    // glass_alpha already includes settings.opacity; do not multiply twice.
     let alpha = if settings.effective_glass() {
         crate::dock_features::glass_alpha(
             settings.opacity,
             settings.glass_transparency,
             settings.dock_glass_blur && !settings.low_resource_mode,
         )
+        .round()
+        .clamp(0.0, 255.0) as u8
+    } else if studio {
+        studio_tint_alpha(settings.opacity)
     } else {
-        f32::from(settings.opacity) * 2.55
-    }
-    .round() as u8;
-    painter.rect_filled(
-        dock,
-        radius,
-        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha),
-    );
-    if !settings.effective_glass() {
-        painter.rect_stroke(dock, radius, Stroke::new(1.0_f32, palette.border));
+        (f32::from(settings.opacity) * 2.55)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    if studio {
+        paint_studio_dock(
+            &painter,
+            dock,
+            radius,
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha),
+            light,
+        );
+    } else {
+        painter.rect_filled(
+            dock,
+            radius,
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha),
+        );
+        painter.rect_stroke(
+            dock,
+            radius,
+            Stroke::new(
+                1.0_f32,
+                if settings.effective_glass() {
+                    Color32::from_white_alpha(170)
+                } else {
+                    palette.border
+                },
+            ),
+        );
     }
     if settings.effective_glass() {
         glass_surface(
@@ -290,7 +348,9 @@ pub(super) fn dock_appearance_preview(ui: &mut Ui, p: Palette, settings: &Settin
             }
             + inward;
         let tile = Rect::from_center_size(c, vec2(side, side));
-        if i == 1 {
+        if i == 0 && studio {
+            studio_launcher(&painter, tile, light, false);
+        } else if i == 2 && settings.dock_show_settings_app {
             let artwork = icon_tile(&painter, tile, settings.icon_shape, light, 1.0);
             settings_app_icon(&painter, artwork, light, IconShape::Native);
         } else {
@@ -320,6 +380,9 @@ pub(super) fn dock_appearance_preview(ui: &mut Ui, p: Palette, settings: &Settin
                 palette.accent
             };
             match settings.indicator_style {
+                IndicatorStyle::Automatic if studio => {
+                    studio_running_marker(&painter, dot, vertical, 1.0, palette.text, 1.0);
+                }
                 IndicatorStyle::Bars => {
                     let size = if vertical {
                         vec2(3.0, 12.0)
@@ -362,8 +425,105 @@ pub(super) fn appearance_tab(
     match page {
         DesktopPage::Home => {}
         DesktopPage::Topbar => topbar_preferences(ui, p, next),
+        DesktopPage::Widgets => {
+            settings_card(ui, p, "TopBar widgets", |ui| {
+                msg(ui, p, "Choose what appears in your TopBar. Items automatically fit the available space.");
+                settings_detail_switch(
+                    ui,
+                    p,
+                    &mut next.widget_clock,
+                    "Date & Time",
+                    "Show the local date and time.",
+                    None,
+                );
+                settings_detail_switch(
+                    ui,
+                    p,
+                    &mut next.widget_battery,
+                    "Battery",
+                    "Show battery and charging status.",
+                    None,
+                );
+                if settings_detail_switch(
+                    ui,
+                    p,
+                    &mut next.widget_media,
+                    "Now Playing",
+                    "Show the real track and cover in the centered notch. Click the notch to open playback controls.",
+                    None,
+                )
+                .changed()
+                    && next.widget_media
+                {
+                    next.media_on_topbar = true;
+                    next.top_bar_media = true;
+                    next.show_media = true;
+                }
+                settings_detail_switch(
+                    ui,
+                    p,
+                    &mut next.widget_timer,
+                    "Focus Timer",
+                    "Start a countdown from the Activity Hub Control Center or here. No online service is used.",
+                    None,
+                );
+                if next.widget_timer && ui.button("Open Focus Timer").clicked() {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(Id::new("focus-timer-open"), true));
+                }
+                settings_detail_switch(
+                    ui,
+                    p,
+                    &mut next.widget_calendar,
+                    "CalenderUI",
+                    "Open your calendar, notes and reminders from TopBar.",
+                    None,
+                );
+                settings_detail_switch(
+                    ui,
+                    p,
+                    &mut next.show_widgets,
+                    "Windows Widgets",
+                    "Open the native Windows Widgets panel.",
+                    None,
+                );
+                if !next.top_bar_enabled {
+                    msg(ui, p, "Enable TopBar to display these widgets.");
+                }
+            });
+            settings_card(ui, p, "System resources", |ui| {
+                let (cpu, ram) = crate::platform::process_metrics::system_usage();
+                ui.label(
+                    cpu.map(|v| format!("System CPU: {v:.1}%"))
+                        .unwrap_or_else(|| "System CPU: waiting for a valid sample".into()),
+                );
+                ui.label(
+                    ram.map(|(used, total)| {
+                        format!(
+                            "Physical memory: {:.1} / {:.1} GiB",
+                            used as f64 / 1073741824.0,
+                            total as f64 / 1073741824.0
+                        )
+                    })
+                    .unwrap_or_else(|| "Physical memory: unavailable".into()),
+                );
+                msg(ui, p, "Live system-wide readings refresh every two seconds while this page is visible. No dedicated background worker is started.");
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(2));
+            });
+        }
         DesktopPage::Personalization => {
+            settings_card(ui, p, "", |ui| dock_appearance_preview(ui, p, next));
             settings_card(ui, p, "Appearance", |ui| {
+                let mut follow = next.theme == Theme::System && next.system_accent_glass;
+                if ui
+                    .checkbox(&mut follow, "Follow Windows theme and glass accent")
+                    .changed()
+                {
+                    next.theme = if follow { Theme::System } else { Theme::Dark };
+                    next.system_accent_glass = follow;
+                }
+                msg(ui, p, "Glass accent requires a compatible dock style and no custom tint. Theme and accent can also be selected independently.");
                 setting_heading(
                     ui,
                     p,
@@ -385,18 +545,27 @@ pub(super) fn appearance_tab(
                     "Dock style",
                 );
                 ui.horizontal_wrapped(|ui| {
-                    settings_chip_value(
-                        ui,
-                        p,
-                        &mut next.dock_style,
-                        DockStyle::Classic,
-                        "Classic shelf",
-                    );
-                    settings_chip_value(ui, p, &mut next.dock_style, DockStyle::Modern, "Modern");
-                    settings_chip_value(ui, p, &mut next.dock_style, DockStyle::Retro, "Retro");
+                    settings_chip_value(ui, p, &mut next.dock_style, DockStyle::Modern, "Studio");
                     settings_chip_value(ui, p, &mut next.dock_style, DockStyle::Glass, "Glass");
+                    settings_chip_value(ui, p, &mut next.dock_style, DockStyle::Classic, "Classic");
+                    settings_chip_value(ui, p, &mut next.dock_style, DockStyle::Retro, "Retro");
                 });
                 let modern = next.dock_style == DockStyle::Modern;
+                msg(ui, p, "Studio uses a slim translucent shelf, fine group dividers and compact running marks. Glass, Classic and Retro remain available.");
+                ui.horizontal_wrapped(|ui| {
+                    for (label, size, gap, height) in [
+                        ("Compact", 36.0_f32, 4.0_f32, 50.0_f32),
+                        ("Comfortable", 48.0, 6.0, 62.0),
+                        ("Large", 62.0, 8.0, 78.0),
+                    ] {
+                        if ui.button(label).clicked() {
+                            next.icon_size = size;
+                            next.icon_spacing = gap;
+                            next.dock_size = height;
+                            next.ensure_dock_fit();
+                        }
+                    }
+                });
                 setting_heading(
                     ui,
                     p,
@@ -415,16 +584,30 @@ pub(super) fn appearance_tab(
                 ui.add(
                     Slider::new(&mut next.dock_shadow, crate::settings::EFFECT_PERCENT).suffix("%"),
                 );
-                resettable_detail_switch(
-                    ui,
-                    p,
-                    &mut next.dock_glass_blur,
-                    factory_settings().dock_glass_blur,
-                    "Native frosted glass",
-                    "Use Windows desktop acrylic when available in the Glass style.",
-                    Some(Icon::Sun),
-                );
-                ui.add_enabled_ui(next.dock_glass_blur, |ui| {
+                if modern {
+                    resettable_detail_switch(
+                        ui,
+                        p,
+                        &mut next.liquid_glass,
+                        factory_settings().liquid_glass,
+                        "Glass material",
+                        "Enable the optional glass material in Studio.",
+                        None,
+                    );
+                }
+                let material = next.effective_glass();
+                ui.add_enabled_ui(material, |ui| {
+                    resettable_detail_switch(
+                        ui,
+                        p,
+                        &mut next.dock_glass_blur,
+                        factory_settings().dock_glass_blur,
+                        "Native frosted glass",
+                        "Use Windows Acrylic when supported. Disabled under resource pressure.",
+                        Some(Icon::Sun),
+                    );
+                });
+                ui.add_enabled_ui(material, |ui| {
                     setting_heading(
                         ui,
                         p,
@@ -452,36 +635,16 @@ pub(super) fn appearance_tab(
                         settings_chip_value(ui, p, &mut next.classic_settings_ui, false, "Modern");
                         settings_chip_value(ui, p, &mut next.classic_settings_ui, true, "Classic");
                     });
-                    ui.add_enabled_ui(modern, |ui| {
-                        resettable_switch(
-                            ui,
-                            p,
-                            &mut next.liquid_glass,
-                            factory_settings().liquid_glass,
-                            "Frosted glass background",
-                        );
-                    });
-                    ui.add_enabled_ui(!next.dock_edge.vertical(), |ui| {
+
+                    ui.add_enabled_ui(!modern && !next.dock_edge.vertical(), |ui| {
                         resettable_switch(
                             ui,
                             p,
                             &mut next.classic_reflections,
                             factory_settings().classic_reflections,
-                            "Icon reflections (horizontal dock)",
+                            "Legacy dock icon reflections",
                         );
                     });
-                    ui.add_enabled_ui(
-                        matches!(next.dock_style, DockStyle::Modern | DockStyle::Glass),
-                        |ui| {
-                            resettable_switch(
-                                ui,
-                                p,
-                                &mut next.adaptive_glass,
-                                factory_settings().adaptive_glass,
-                                "Adaptive glass tint",
-                            );
-                        },
-                    );
                     setting_heading(
                         ui,
                         p,
@@ -496,19 +659,83 @@ pub(super) fn appearance_tab(
                     );
                 });
             });
-            settings_card(ui, p, "Glass material", |ui| {
-                ui.add_enabled_ui(next.effective_glass(), |ui| {
-                    setting_heading(ui, p, &mut next.glass_highlights, factory_settings().glass_highlights, "Edge highlights");
-                    ui.add(Slider::new(&mut next.glass_highlights, crate::settings::EFFECT_PERCENT).suffix("%"));
-                    setting_heading(ui, p, &mut next.glass_depth, factory_settings().glass_depth, "Optical depth");
-                    ui.add(Slider::new(&mut next.glass_depth, crate::settings::EFFECT_PERCENT).suffix("%"));
+            if next.effective_glass() {
+                settings_card(ui, p, "Glass material details", |ui| {
+                    setting_heading(
+                        ui,
+                        p,
+                        &mut next.glass_highlights,
+                        factory_settings().glass_highlights,
+                        "Edge highlights",
+                    );
+                    ui.add(
+                        Slider::new(&mut next.glass_highlights, crate::settings::EFFECT_PERCENT)
+                            .suffix("%"),
+                    );
+                    setting_heading(
+                        ui,
+                        p,
+                        &mut next.glass_depth,
+                        factory_settings().glass_depth,
+                        "Optical depth",
+                    );
+                    ui.add(
+                        Slider::new(&mut next.glass_depth, crate::settings::EFFECT_PERCENT)
+                            .suffix("%"),
+                    );
                     resettable_detail_switch(ui, p, &mut next.system_accent_glass, false, "Follow Windows accent", "Uses the system glass color, including wallpaper-based accent when Windows is configured that way.", None);
-                    resettable_switch(ui, p, &mut next.dynamic_transparency, true, "Adjust transparency behind windows");
-                    resettable_switch(ui, p, &mut next.directional_glass, false, "Cursor-responsive glass highlights");
+                    resettable_switch(
+                        ui,
+                        p,
+                        &mut next.dynamic_transparency,
+                        true,
+                        "Adjust transparency behind windows",
+                    );
+                    resettable_switch(
+                        ui,
+                        p,
+                        &mut next.directional_glass,
+                        false,
+                        "Cursor-responsive glass highlights",
+                    );
                 });
+            }
+        }
+        DesktopPage::Layouts => {
+            settings_card(ui, p, "Desktop layout presets", |ui| {
+                msg(ui, p, "Presets change appearance and motion only; pinned apps and Windows integration permissions are preserved.");
+                for (name, style, motion, low, media) in [
+                    ("Studio", DockStyle::Modern, true, false, true),
+                    ("Classic", DockStyle::Classic, true, false, true),
+                    ("Minimal", DockStyle::Modern, false, false, false),
+                    ("Productivity", DockStyle::Glass, true, false, true),
+                    ("Gaming", DockStyle::Modern, false, true, false),
+                ] {
+                    if ui.button(name).clicked() {
+                        next.dock_style = style;
+                        next.animations = motion;
+                        next.low_resource_mode = low;
+                        next.show_media = media;
+                    }
+                }
             });
             settings_card(ui, p, "Appearance presets", |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if ui.button("Slim shelf").clicked() {
+                        next.dock_style = DockStyle::Modern;
+                        next.liquid_glass = false;
+                        next.custom_tint = false;
+                        next.icon_shape = IconShape::Native;
+                        next.icon_size = 48.0;
+                        next.dock_size = 60.0;
+                        next.icon_spacing = 7.0;
+                        next.dock_margin = 4.0;
+                        next.dock_roundness = 28;
+                        next.dock_shadow = 24;
+                        next.opacity = 84;
+                        next.indicator_style = crate::settings::IndicatorStyle::Automatic;
+                        next.ensure_dock_fit();
+                    }
                     if ui.button("Clear glass").clicked() {
                         next.dock_style = DockStyle::Glass;
                         next.liquid_glass = true;
@@ -562,6 +789,13 @@ pub(super) fn appearance_tab(
             });
         }
         DesktopPage::DockIcons => {
+            settings_card(ui, p, "Dock contents", |ui| {
+                resettable_detail_switch(ui, p, &mut next.dock_show_settings_app, true,
+                    "Settings shortcut", "Keep Settings in the utilities group. An open Settings window remains visible even when its shortcut is hidden.", None);
+                resettable_detail_switch(ui, p, &mut next.dock_window_counts, false,
+                    "Window count badges", "Show a count on apps with several windows. Running dots and notification badges remain independent.", None);
+                msg(ui, p, "The launcher opens your apps on the left; Settings and Calendar join system utilities after the app group.");
+            });
             settings_card(ui, p, "Icon shape and proportions", |ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 85.0).clamp(72.0, 300.0);
                 setting_heading(
@@ -678,6 +912,8 @@ pub(super) fn appearance_tab(
                     );
                 });
             });
+        }
+        DesktopPage::IconAppearance => {
             settings_card(ui, p, "Colors and indicators", |ui| {
                 resettable_switch(
                     ui,
@@ -822,8 +1058,9 @@ pub(super) fn appearance_tab(
                     p,
                     &mut next.adaptive_effects,
                     true,
-                    "Limit effects to 30 FPS on battery saver or low-resource mode",
+                    "Adapt effects to hardware and resource pressure",
                 );
+                msg(ui, p, "On PCs with four or fewer logical processors, adaptive effects simplify shadows, reflections and native dock blur without disabling hover motion. Resource pressure and power-saving reduce the animation frame budget.");
             });
             settings_card(ui, p, "Motion details", |ui| {
                 ui.add_enabled_ui(settings_motion_enabled(next), |ui| {
@@ -832,7 +1069,7 @@ pub(super) fn appearance_tab(
                         p,
                         &mut next.elastic_magnification,
                         true,
-                        "Elastic hover magnification",
+                        "Soft cursor-following magnification",
                     );
                     resettable_switch(
                         ui,
@@ -862,7 +1099,7 @@ pub(super) fn appearance_tab(
                         p,
                         &mut next.indicator_motion,
                         true,
-                        "Fade running indicators",
+                        "Animate running and focused indicators",
                     );
                     resettable_switch(
                         ui,
@@ -900,7 +1137,7 @@ pub(super) fn appearance_tab(
                         }
                     });
                 resettable_detail_switch(ui, p, &mut next.suspend_inactive_displays, true,
-                    "Suspend inactive displays", "After five minutes, release secondary dock and TopBar rendering resources. Wake when activity is observed; primary navigation remains available.", Some(Icon::Power));
+                    "Suspend inactive displays", "After five minutes, release secondary dock and status-group rendering resources. The notch stays visible. Wake when activity is observed.", Some(Icon::Power));
 
                 resettable_detail_switch(
                     ui, p, &mut next.low_resource_mode, factory_settings().low_resource_mode,
@@ -1054,8 +1291,32 @@ pub(super) fn appearance_tab(
                             p,
                             &mut next.minimize_feedback,
                             factory_settings().minimize_feedback,
-                            "Animate window toward dock icon",
+                            "Animate minimizing and restoring windows",
                         );
+                        use crate::settings::WindowMotionStyle;
+                        setting_heading(ui, p, &mut next.window_motion_style,
+                            WindowMotionStyle::Genie, "Window transition style");
+                        ui.horizontal_wrapped(|ui| {
+                            for (style, label) in [(WindowMotionStyle::Genie, "Genie"),
+                                (WindowMotionStyle::Scale, "Scale"), (WindowMotionStyle::Glide, "Glide"),
+                                (WindowMotionStyle::Off, "Windows only")] {
+                                settings_chip_value(ui, p, &mut next.window_motion_style, style, label);
+                            }
+                        });
+                        msg(ui, p, "Genie tapers the real DWM preview; Scale and Glide use a single lightweight preview. Windows only retains native animation. Unavailable previews release the optional native-animation replacement.");
+                    });
+                    // Always allow disabling the Windows integration, even if
+                    // other motion controls are temporarily unavailable.
+                    let can_replace = next.replace_native_window_animation
+                        || (next.minimize_feedback && settings_motion_enabled(next)
+                            && next.window_motion_style != crate::settings::WindowMotionStyle::Off);
+                    ui.add_enabled_ui(can_replace, |ui| {
+                        resettable_detail_switch(ui, p, &mut next.replace_native_window_animation, false,
+                            "Replace Windows minimize and restore animation",
+                            "Temporarily disables the native effect for this Windows session to avoid overlapping animations. Restores the original preference when disabled or DesktopUI exits. Apps without a usable preview may minimize instantly.", None);
+                        if next.replace_native_window_animation {
+                            msg(ui, p, crate::platform::motion_policy::status_text());
+                        }
                     });
                     resettable_switch(
                         ui,
@@ -1138,6 +1399,14 @@ pub(super) fn appearance_tab(
                     "Copies regular local files up to 512 MB. Originals are retained and existing files are never overwritten.",None);
             });
             settings_card(ui, p, "Pinning and application behavior", |ui| {
+                if ui
+                    .button("Import pinned apps from Windows taskbar")
+                    .clicked()
+                {
+                    out.push(Command::ImportTaskbarPins);
+                }
+                msg(ui, p, "Adds your taskbar's pinned apps to the dock. Your taskbar and current dock apps stay as they are.");
+                ui.separator();
                 resettable_switch(
                     ui,
                     p,
@@ -1235,7 +1504,7 @@ pub(super) fn appearance_tab(
                         p,
                         &mut next.spring_loaded_folders,
                         factory_settings().spring_loaded_folders,
-                        "Open a folder when dragging files over its icon",
+                        "Expand folder stacks while dragging files",
                     );
                 });
                 resettable_switch(
@@ -1252,6 +1521,7 @@ pub(super) fn appearance_tab(
                     factory_settings().show_minimized_windows,
                     "Separate minimized windows",
                 );
+                msg(ui, p, "Minimized tiles use the app icon at rest. Hover for a real Windows preview where available, or click to restore. Live previews remain optional to save GPU memory.");
                 resettable_switch(
                     ui,
                     p,
@@ -1264,8 +1534,9 @@ pub(super) fn appearance_tab(
                     p,
                     &mut next.application_overview,
                     factory_settings().application_overview,
-                    "Show window picker for apps with multiple windows",
+                    "Application window overview (live previews)",
                 );
+                msg(ui, p, "Right-click an app and choose Application window overview. DesktopUI pages through current-desktop windows using live thumbnails when supported; otherwise a window list is available.");
                 resettable_switch(
                     ui,
                     p,
@@ -1274,6 +1545,8 @@ pub(super) fn appearance_tab(
                     "Double-click to minimize all app windows",
                 );
             });
+        }
+        DesktopPage::AppRules => {
             settings_card(ui, p, "Application rules", |ui| {
                 app_rules(ui, p, next, false)
             });
@@ -1332,6 +1605,14 @@ pub(super) fn appearance_tab(
             });
         }
         DesktopPage::Launcher => {
+            settings_card(ui, p, "App visibility", |ui| {
+                ui.checkbox(
+                    &mut next.launcher_hide_utilities,
+                    "Hide uninstallers and maintenance utilities",
+                );
+                msg(ui, p, "Turn this off to show maintenance apps. Use application rules to hide individual apps.");
+                app_rules(ui, p, next, false);
+            });
             settings_card(ui, p, "Additional search sources", |ui| {
                 resettable_switch(
                     ui,
@@ -1435,31 +1716,7 @@ pub(super) fn appearance_tab(
                 open_settings_link(ui.ctx(), SettingsTab::System, GeneralPage::Shortcuts);
             }
         }
-        DesktopPage::Display => {
-            settings_card(ui, p, "Edge spacing", |ui| {
-                setting_heading(
-                    ui,
-                    p,
-                    &mut next.dock_margin,
-                    factory_settings().dock_margin,
-                    "Floating margin",
-                );
-                ui.add(
-                    Slider::new(&mut next.dock_margin, crate::settings::DOCK_MARGIN).suffix(" pt"),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (alignment, label) in
-                        [(0.0_f32, "Start"), (0.5_f32, "Center"), (1.0_f32, "End")]
-                    {
-                        if ui.button(label).clicked() {
-                            let (x, y) = next.dock_edge.anchor(alignment);
-                            next.dock_x = x;
-                            next.dock_y = y;
-                        }
-                    }
-                });
-            });
-
+        DesktopPage::Displays => {
             let displays = display_info(ui.ctx());
             settings_card(ui, p, "Connected displays", |ui| {
                 if displays.is_empty() {
@@ -1593,6 +1850,33 @@ pub(super) fn appearance_tab(
                 });
                 msg(ui, p, "Extra docks follow connected displays and overlay the desktop. Only the main dock reserves Windows work area.");
             });
+        }
+        DesktopPage::Display => {
+            settings_card(ui, p, "Edge spacing", |ui| {
+                setting_heading(
+                    ui,
+                    p,
+                    &mut next.dock_margin,
+                    factory_settings().dock_margin,
+                    "Floating margin",
+                );
+                ui.add(
+                    Slider::new(&mut next.dock_margin, crate::settings::DOCK_MARGIN).suffix(" pt"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (alignment, label) in
+                        [(0.0_f32, "Start"), (0.5_f32, "Center"), (1.0_f32, "End")]
+                    {
+                        if ui.button(label).clicked() {
+                            let (x, y) = next.dock_edge.anchor(alignment);
+                            next.dock_x = x;
+                            next.dock_y = y;
+                        }
+                    }
+                });
+            });
+
+            let displays = display_info(ui.ctx());
             settings_card(ui, p, "Visibility and screen space", |ui| {
                 let previous = if next.intelligent_hide {
                     1u8
@@ -1779,7 +2063,7 @@ fn app_rules(ui: &mut Ui, p: Palette, next: &mut Settings, icons: bool) {
     ui.horizontal(|ui| {
         ui.add(
             TextEdit::singleline(&mut path)
-                .hint_text("Application executable path")
+                .hint_text(RichText::new("Application executable path").color(p.muted))
                 .desired_width((ui.available_width() - 64.0).max(80.0)),
         );
         let candidate = PathBuf::from(path.trim().trim_matches('"'));
@@ -1815,7 +2099,10 @@ fn app_rules(ui: &mut Ui, p: Palette, next: &mut Settings, icons: bool) {
                 if icons {
                     let mut icon = rule.icon.to_string_lossy().into_owned();
                     if ui
-                        .add(TextEdit::singleline(&mut icon).hint_text("C:\\Icons\\app.ico"))
+                        .add(
+                            TextEdit::singleline(&mut icon)
+                                .hint_text(RichText::new("C:\\Icons\\app.ico").color(p.muted)),
+                        )
                         .changed()
                     {
                         rule.icon = PathBuf::from(icon.trim_matches('"'));
@@ -1906,7 +2193,7 @@ fn app_rules(ui: &mut Ui, p: Palette, next: &mut Settings, icons: bool) {
                     ui.label("Launcher search alias");
                     ui.add(
                         TextEdit::singleline(&mut rule.launch_alias)
-                            .hint_text("e.g. work browser")
+                            .hint_text(RichText::new("e.g. work browser").color(p.muted))
                             .char_limit(48),
                     );
                     ui.label("Click behavior");
@@ -1938,7 +2225,7 @@ pub(super) fn topbar_preferences(ui: &mut Ui, p: Palette, next: &mut Settings) {
             &mut next.top_bar_enabled,
             true,
             "Enable TopBar",
-            "Fits the top edge of each selected display. Turn off to allow a top-mounted dock.",
+            "Enables the transparent status bar and separate centered notch. Turn off to allow a top-mounted dock.",
             None,
         );
         ui.add_enabled_ui(next.top_bar_enabled, |ui| {
@@ -1955,8 +2242,8 @@ pub(super) fn topbar_preferences(ui: &mut Ui, p: Palette, next: &mut Settings) {
                 p,
                 &mut always,
                 true,
-                "Stay visible above applications",
-                "Keep the TopBar above normal and snapped windows. Turn off to hide when covered.",
+                "Keep status icons above applications",
+                "Controls the status groups only. The notch stays above normal, maximized and snapped apps and hides over detected fullscreen windows.",
                 None,
             );
             next.top_bar_desktop_only = !always;
@@ -1966,25 +2253,258 @@ pub(super) fn topbar_preferences(ui: &mut Ui, p: Palette, next: &mut Settings) {
                     p,
                     &mut next.top_bar_fullscreen,
                     false,
-                    "Show over full-screen applications",
+                    "Show status icons over fullscreen applications",
                 );
             });
+        });
+    });
+    settings_card(ui, p, "Notch — size & appearance", |ui| {
+        use crate::settings::{NOTCH_HEIGHT, NOTCH_MUSIC_EXPANSION, NOTCH_WIDTH};
+        ui.add_enabled_ui(next.top_bar_enabled, |ui| {
+            let defaults = factory_settings();
+            setting_heading(ui, p, &mut next.notch_idle_width, defaults.notch_idle_width, "Idle width");
+            ui.add(Slider::new(&mut next.notch_idle_width, NOTCH_WIDTH).suffix(" pt"));
+            setting_heading(ui, p, &mut next.notch_height, defaults.notch_height, "Height");
+            ui.add(Slider::new(&mut next.notch_height, NOTCH_HEIGHT).suffix(" pt"));
+            setting_heading(ui, p, &mut next.notch_music_expansion, defaults.notch_music_expansion, "Music expansion");
+            ui.add_enabled(next.top_bar_media && next.widget_media,
+                Slider::new(&mut next.notch_music_expansion, NOTCH_MUSIC_EXPANSION).suffix(" pt"));
+            resettable_detail_switch(ui, p, &mut next.notch_hover_expand, defaults.notch_hover_expand,
+                "Expand on hover", "Adds room for the artwork and track name when the pointer is over the notch.", None);
+
+            // Pure settings preview: no extra native window or animation loop.
+            let layout = next.notch_layout();
+            let width = ui.available_width().max(1.0);
+            let preview_scale = (width / crate::settings::NOTCH_PANEL_WIDTH as f32).min(0.72);
+            for (label, logical_width) in [("Idle", layout.idle_width), ("Now playing", layout.media_width)] {
+                ui.label(RichText::new(format!("{label} · {} × {} pt", logical_width.round() as u16, layout.height.round() as u16)).small().color(p.muted));
+                let (area, _) = ui.allocate_exact_size(vec2(width, (layout.height * preview_scale + 6.0).max(16.0)), Sense::hover());
+                let shape = Rect::from_center_size(area.center(), vec2(logical_width * preview_scale, layout.height * preview_scale));
+                let painter = ui.painter();
+                painter.rect_filled(area, 6.0, p.tile);
+                painter.rect_filled(shape, (layout.height * preview_scale / 3.0).min(12.0),
+                    Color32::from_rgb(next.notch_background_rgb()[0], next.notch_background_rgb()[1], next.notch_background_rgb()[2]));
+            }
+            msg(ui, p, "Sizes are logical points, automatically scaled for your display. Narrow screens limit expansion to avoid covering status icons.");
+        });
+    });
+    settings_card(ui, p, "Notch content", |ui| {
+        use crate::settings::NotchIdle;
+        let defaults = factory_settings();
+        ui.add_enabled_ui(next.top_bar_enabled, |ui| {
+            setting_heading(ui, p, &mut next.notch_idle, defaults.notch_idle, "When idle");
+            ui.horizontal_wrapped(|ui| {
+                for mode in NotchIdle::ALL {
+                    settings_chip_value(ui, p, &mut next.notch_idle, mode, mode.label());
+                }
+            });
+            msg(ui, p, "Clock and battery require their corresponding widgets. Active music takes priority, then the timer, then charging.");
+            if resettable_detail_switch(ui, p, &mut next.top_bar_media, defaults.top_bar_media,
+                "Now playing", "Show the active Windows media session in the notch.", None).changed() {
+                next.media_on_topbar = next.top_bar_media;
+            }
+            ui.add_enabled_ui(next.top_bar_media && next.widget_media, |ui| {
+                resettable_switch(ui, p, &mut next.notch_artwork, defaults.notch_artwork, "Album artwork");
+                resettable_switch(ui, p, &mut next.notch_artist, defaults.notch_artist, "Artist and media source");
+                resettable_switch(ui, p, &mut next.notch_pause_button, defaults.notch_pause_button, "Pause button on hover");
+            });
+            resettable_detail_switch(ui, p, &mut next.notch_charging, defaults.notch_charging,
+                "Charging activity", "Show charging information when the Battery widget is enabled.", None);
+            resettable_detail_switch(ui, p, &mut next.notch_volume, defaults.notch_volume,
+                "Volume activity", "Briefly show actual Windows volume or mute changes, then return to music or the normal notch.", None);
+            resettable_detail_switch(ui, p, &mut next.notch_timer, defaults.notch_timer,
+                "Active Focus Timer", "Show countdowns without changing whether the timer runs.", None);
+        });
+    });
+    settings_card(ui, p, "Control Center layout", |ui| {
+        use crate::settings::HubTile;
+        ui.add_enabled_ui(next.top_bar_enabled, |ui| {
+            msg(ui, p, "Move tiles up or down to change their reading order. Hide individual tiles without disabling their Windows features. Adjacent compact tiles share a row when space allows.");
+            // Stable IDs belong to the tile identity, never its row index.
+            let order = next.hub_tile_order.clone();
+            let mut swap = None;
+            for (index, tile) in order.iter().copied().enumerate() {
+                ui.push_id(tile.label(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut visible = !next.hub_hidden_tiles.contains(&tile);
+                        let label = tile.label();
+                        if ui.checkbox(&mut visible, label).changed() {
+                            if visible { next.hub_hidden_tiles.retain(|item| *item != tile); }
+                            else { next.hub_hidden_tiles.push(tile); }
+                        }
+                        let up_label = format!("Move {label} earlier");
+                        let up = ui.add_enabled(index > 0, Button::new("↑")).on_hover_text(up_label.as_str());
+                        up.widget_info(|| WidgetInfo::labeled(WidgetType::Button, index > 0, up_label.as_str()));
+                        if up.clicked() { swap = Some((index, index - 1)); }
+                        let down_label = format!("Move {label} later");
+                        let down = ui.add_enabled(index + 1 < order.len(), Button::new("↓")).on_hover_text(down_label.as_str());
+                        down.widget_info(|| WidgetInfo::labeled(WidgetType::Button, index + 1 < order.len(), down_label.as_str()));
+                        if down.clicked() { swap = Some((index, index + 1)); }
+                    });
+                    if !tile.available(next) {
+                        ui.label(RichText::new("Disabled by the corresponding widget or Control Center setting.").small().color(p.muted));
+                    }
+                });
+                if index + 1 < order.len() { ui.separator(); }
+            }
+            if let Some((a,b)) = swap { next.hub_tile_order.swap(a,b); }
+            if ui.button("Reset tile order and visibility").clicked() {
+                next.hub_tile_order = HubTile::ALL.to_vec();
+                next.hub_hidden_tiles.clear();
+            }
+        });
+    });
+    settings_card(ui, p, "Notch & Control Center — colors", |ui| {
+        use crate::settings::{opaque_rgb, readable_rgb, visible_accent_rgb};
+        let defaults = factory_settings();
+        ui.add_enabled_ui(next.top_bar_enabled, |ui| {
+            let color = |rgb: [u8; 3]| Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            setting_heading(ui, p, &mut next.notch_background, defaults.notch_background, "Notch background");
+            ui.color_edit_button_srgb(&mut next.notch_background);
+            setting_heading(ui, p, &mut next.notch_accent, defaults.notch_accent, "Notch accent");
+            ui.color_edit_button_srgb(&mut next.notch_accent);
+            resettable_switch(ui, p, &mut next.hub_match_notch, defaults.hub_match_notch,
+                "Match Control Center to notch background");
+            ui.add_enabled_ui(!next.hub_match_notch, |ui| {
+                setting_heading(ui, p, &mut next.hub_background, defaults.hub_background, "Control Center background");
+                ui.color_edit_button_srgb(&mut next.hub_background);
+            });
+            setting_heading(ui, p, &mut next.hub_tile, defaults.hub_tile, "Control Center tiles");
+            ui.color_edit_button_srgb(&mut next.hub_tile);
+            setting_heading(ui, p, &mut next.hub_accent, defaults.hub_accent, "Control Center accent");
+            ui.color_edit_button_srgb(&mut next.hub_accent);
+
+            // A lightweight, static preview of both surfaces with their real
+            // contrast policy; no extra viewport or continuous repaint.
+            let notch = next.notch_background_rgb();
+            let panel = next.hub_background_rgb();
+            let tile = opaque_rgb(next.hub_tile);
+            let width = ui.available_width().max(1.0);
+            let (preview, _) = ui.allocate_exact_size(vec2(width, 118.0), Sense::hover());
+            let painter = ui.painter().with_clip_rect(preview);
+            painter.rect_filled(preview, 12.0, p.panel);
+            if width >= 90.0 {
+                let card = preview.shrink(8.0);
+                painter.rect_filled(card, 12.0, color(panel));
+                let cap = Rect::from_center_size(pos2(card.center().x, card.top() + 13.0),
+                    vec2(card.width().min(156.0), 26.0));
+                painter.rect_filled(cap, 8.0, color(notch));
+                painter.circle_filled(cap.left_center() + vec2(13.0, 0.0), 4.0,
+                    color(visible_accent_rgb(next.notch_accent, notch)));
+                if cap.width() >= 90.0 {
+                    painter.text(cap.center(), Align2::CENTER_CENTER, "Controls",
+                        FontId::proportional(12.0), color(readable_rgb(notch)));
+                }
+                let tiles = Rect::from_min_max(pos2(card.left() + 8.0, card.top() + 36.0), card.right_bottom() - vec2(8.0, 8.0));
+                let tile_width = (tiles.width() - 6.0) * 0.5;
+                if tile_width > 45.0 {
+                    for (i, label) in ["Wi-Fi", "Volume"].iter().enumerate() {
+                        let r = Rect::from_min_size(pos2(tiles.left() + i as f32 * (tile_width + 6.0), tiles.top()),
+                            vec2(tile_width, tiles.height()));
+                        painter.rect_filled(r, 8.0, color(tile));
+                        painter.circle_filled(r.left_center() + vec2(11.0, 0.0), 4.0,
+                            color(visible_accent_rgb(next.hub_accent, tile)));
+                        if r.width() > 65.0 {
+                            painter.text(r.center() + vec2(5.0, 0.0), Align2::CENTER_CENTER, *label,
+                                FontId::proportional(11.0), color(readable_rgb(tile)));
+                        }
+                    }
+                }
+            }
+            msg(ui, p, "Text adjusts automatically for the selected surface. Black is rendered nearly black to preserve the notch’s native transparency.");
+            if ui.button("Reset notch & Control Center colors").clicked() {
+                next.notch_background = defaults.notch_background;
+                next.notch_accent = defaults.notch_accent;
+                next.hub_match_notch = defaults.hub_match_notch;
+                next.hub_background = defaults.hub_background;
+                next.hub_tile = defaults.hub_tile;
+                next.hub_accent = defaults.hub_accent;
+            }
+        });
+    });
+    settings_card(ui, p, "Notch & Control Center — material", |ui| {
+        use crate::settings::{NotchBlur, NOTCH_OPACITY};
+        let defaults = factory_settings();
+        ui.add_enabled_ui(next.top_bar_enabled, |ui| {
+            setting_heading(ui, p, &mut next.notch_opacity, defaults.notch_opacity, "Notch opacity");
+            ui.add(Slider::new(&mut next.notch_opacity, NOTCH_OPACITY).suffix("%"));
+            setting_heading(ui, p, &mut next.notch_blur, defaults.notch_blur, "Notch blur");
+            ui.horizontal_wrapped(|ui| {
+                for mode in NotchBlur::ALL {
+                    settings_chip_value(ui, p, &mut next.notch_blur, mode, mode.label());
+                }
+            });
+            if next.notch_opacity == 100 && next.notch_blur != NotchBlur::Off {
+                msg(ui, p, "Lower notch opacity below 100% to see the backdrop.");
+            }
+            ui.separator();
+            setting_heading(ui, p, &mut next.hub_opacity, defaults.hub_opacity, "Control Center opacity");
+            ui.add(Slider::new(&mut next.hub_opacity, NOTCH_OPACITY).suffix("%"));
+            setting_heading(ui, p, &mut next.hub_blur, defaults.hub_blur, "Control Center blur");
+            ui.horizontal_wrapped(|ui| {
+                for mode in NotchBlur::ALL {
+                    settings_chip_value(ui, p, &mut next.hub_blur, mode, mode.label());
+                }
+            });
+            if next.hub_opacity == 100 && next.hub_blur != NotchBlur::Off {
+                msg(ui, p, "Lower Control Center opacity below 100% to see the backdrop.");
+            }
+            msg(ui, p, "Off uses only transparency. Automatic follows the existing Control Center glass preference. Frosted requests Windows Acrylic. Windows controls its blur radius; DesktopUI disables native blur during motion, gaming and resource pressure. Unsupported systems retain ordinary transparency.");
+            if ui.button("Reset transparency & blur").clicked() {
+                next.notch_opacity = defaults.notch_opacity;
+                next.notch_blur = defaults.notch_blur;
+                next.hub_opacity = defaults.hub_opacity;
+                next.hub_blur = defaults.hub_blur;
+            }
+        });
+    });
+    settings_card(ui, p, "Notch — motion & performance", |ui| {
+        use crate::settings::{NotchMotion, NOTCH_SPEED};
+        ui.add_enabled_ui(next.top_bar_enabled, |ui| {
+            let defaults = factory_settings();
+            setting_heading(ui, p, &mut next.notch_motion, defaults.notch_motion, "Animation style");
+            ui.horizontal_wrapped(|ui| {
+                for motion in NotchMotion::ALL {
+                    settings_chip_value(ui, p, &mut next.notch_motion, motion, motion.label());
+                }
+            });
+            let description = match next.notch_motion {
+                NotchMotion::Adaptive => "Recommended. Uses lighter effects when memory is constrained or the PC has few CPU threads.",
+                NotchMotion::Smooth => "Full crossfades and gradual expansion, limited by the display and global frame-rate setting.",
+                NotchMotion::Fast => "Shorter transitions with the same continuous width and media fade.",
+                NotchMotion::Lightweight => "Up to 30 FPS, one media layer at a time, and no native glass for the notch Control Center.",
+                NotchMotion::Off => "Changes size and opens the Control Center without animation.",
+                NotchMotion::Glide => "A continuous cubic transition with a soft start and finish.",
+                NotchMotion::Spring => "A responsive, critically damped spring-like transition without overshoot.",
+                NotchMotion::Gentle => "Slower movement with a soft acceleration and graceful finish.",
+                NotchMotion::Crisp => "Quick expansion and a controlled deceleration.",
+            };
+            msg(ui, p, description);
+            ui.add_enabled_ui(next.notch_motion != NotchMotion::Off, |ui| {
+                setting_heading(ui, p, &mut next.notch_speed, defaults.notch_speed, "Animation speed");
+                ui.add(Slider::new(&mut next.notch_speed, NOTCH_SPEED).suffix("%"));
+            });
+            msg(ui, p, "Global reduced motion and gaming preferences take priority. Low-end hardware and sustained system pressure use lighter rendering with the selected motion curve.");
+            if ui.button("Reset notch size & motion").clicked() {
+                next.notch_idle_width = defaults.notch_idle_width;
+                next.notch_height = defaults.notch_height;
+                next.notch_music_expansion = defaults.notch_music_expansion;
+                next.notch_hover_expand = defaults.notch_hover_expand;
+                next.notch_motion = defaults.notch_motion;
+                next.notch_speed = defaults.notch_speed;
+            }
         });
     });
     settings_card(ui, p, "Menu items", |ui| {
         ui.add_enabled_ui(next.top_bar_enabled, |ui| {
             resettable_switch(ui, p, &mut next.top_bar_file, true, "File Explorer");
-            resettable_switch(ui, p, &mut next.top_bar_media, true, "Media playback");
-            if !next.top_bar_media {
-                next.media_on_topbar = false;
-            }
             resettable_switch(ui, p, &mut next.top_bar_wifi, true, "Internet and Wi-Fi");
             resettable_switch(ui, p, &mut next.top_bar_battery, true, "Battery");
-            resettable_switch(ui, p, &mut next.top_bar_search, true, "Search launcher");
+            resettable_switch(ui, p, &mut next.top_bar_search, true, "Universal Search");
             msg(
                 ui,
                 p,
-                "Control Center remains available whenever TopBar is enabled.",
+                "The notch expands into Control Center and hides over fullscreen apps. Its height and animation are adjustable above.",
             );
         });
     });

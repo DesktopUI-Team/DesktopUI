@@ -515,7 +515,7 @@ pub fn avoid_overlap(own: HWND, window: &AppWindow, monitor: RECT, strip: RECT) 
         a.hwnd == window.hwnd && a.pid == window.owner_pid && a.thread == window.owner_thread
     };
     let Some(target) = target else {
-        if last.as_ref().is_some_and(|a| same_window(a)) {
+        if last.as_ref().is_some_and(&same_window) {
             *last = None;
         }
         return false;

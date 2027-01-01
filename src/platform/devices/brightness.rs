@@ -152,14 +152,10 @@ fn ddc(monitor: HMONITOR, set: Option<u8>) -> Option<u8> {
         retry(DDC_ATTEMPTS, || {
             (unsafe { SetMonitorBrightness(handle, target) } != 0).then_some(())
         })?;
-        // Monitors often need a moment before they answer again. If the
-        // write was accepted but the read-back fails, report what was
-        // written instead of claiming the change was refused.
+        // Only a read-back establishes the current level. Do not display a
+        // guessed value if the monitor accepted a command but cannot be read.
         thread::sleep(DDC_PAUSE);
-        return match ddc_range(handle) {
-            Some((min, current, max)) => percent(min, current, max),
-            None => percent(min, target, max),
-        };
+        return ddc_range(handle).and_then(|(min, current, max)| percent(min, current, max));
     }
     None
 }
@@ -240,12 +236,22 @@ fn operate(index: usize, value: Option<u8>) -> Outcome {
     // WMI typically controls embedded panels, not external displays.
     // On multiple monitors never apply an unqualified WMI change.
     let single = monitors.len() == 1;
+    let ddc_level = ddc(monitor.handle, None);
     let apply = |set: Option<u8>| {
-        ddc(monitor.handle, set).or_else(|| match set {
-            _ if !single => None,
-            Some(n) => wmi_set(n),
-            None => wmi_read(),
-        })
+        if ddc_level.is_some() {
+            if set.is_none() {
+                ddc_level
+            } else {
+                ddc(monitor.handle, set)
+            }
+        } else if single {
+            match set {
+                Some(n) => wmi_set(n),
+                None => wmi_read(),
+            }
+        } else {
+            None
+        }
     };
     match value {
         None => Outcome {

@@ -1,8 +1,8 @@
 //! Single coalescing writer for ordinary preference edits. Safety-critical
 //! preview/exit operations wait for the same queue, preventing stale overwrites.
 //!
-//! Disk protection: one coalescing queue, rolling minute/hour limits, and no
-//! automatic retries. A single reserved final save is available on clean exit.
+//! Disk protection: one coalescing queue, rolling minute/hour limits, and bounded
+//! retries for transient file access errors. A single reserved final save is available on clean exit.
 use crate::settings::Settings;
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -11,8 +11,8 @@ use std::{
 };
 
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
-const URGENT_INTERVAL: Duration = Duration::from_secs(1);
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+const URGENT_INTERVAL: Duration = Duration::ZERO;
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct State {
@@ -44,7 +44,32 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn run(shared: &Shared) {
+fn transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(io.raw_os_error(), Some(5 | 32 | 33 | 170))
+                || matches!(
+                    io.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                )
+        })
+    })
+}
+
+fn save_with_retry(settings: &Settings) -> Result<(), String> {
+    for attempt in 0..3 {
+        match settings.save() {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < 2 && transient(&error) => {
+                std::thread::sleep(Duration::from_millis(150 * (1 << attempt)));
+            }
+            Err(error) => return Err(format!("{error:#}")),
+        }
+    }
+    unreachable!()
+}
+
+fn run(shared: &Shared, ctx: &eframe::egui::Context) {
     let (mutex, wake) = shared;
     let mut last_attempt: Option<Instant> = None;
     let mut minute = crate::write_budget::Window::new(12, Duration::from_secs(60));
@@ -97,10 +122,8 @@ fn run(shared: &Shared) {
         drop(s);
 
         // A panic in `save` must not kill the writer and stall every later edit.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            settings.save().map_err(|e| e.to_string())
-        }))
-        .unwrap_or_else(|_| Err("Settings save panicked".into()));
+        let result = catch_unwind(AssertUnwindSafe(|| save_with_retry(&settings)))
+            .unwrap_or_else(|_| Err("Settings save panicked".into()));
 
         let mut s = lock(mutex);
         let announce = announce || s.report.as_ref().is_some_and(|(a, _)| *a);
@@ -108,6 +131,8 @@ fn run(shared: &Shared) {
         s.last = Some(result.clone());
         s.report = Some((announce, result));
         wake.notify_all();
+        drop(s);
+        ctx.request_repaint();
     }
 }
 
@@ -123,10 +148,10 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(ctx: eframe::egui::Context) -> Self {
         let state = Arc::new(Shared::default());
         let worker = state.clone();
-        std::thread::spawn(move || run(&worker));
+        std::thread::spawn(move || run(&worker, &ctx));
         Self { state }
     }
 
@@ -163,7 +188,7 @@ impl Writer {
         let s = wait_for(wake, s, id);
         if s.completed < id {
             return Err(
-                "Settings save is deferred or still running; the latest edit remains queued".into(),
+                "Settings save did not finish within 10 seconds; the latest edit remains queued (disk write limits or a slow file operation)".into(),
             );
         }
         s.last
@@ -178,8 +203,27 @@ impl Drop for Writer {
         let (mutex, wake) = &*self.state;
         let mut s = lock(mutex);
         s.closed = true;
+        s.final_flush = true;
         wake.notify_all();
         let id = s.serial;
         drop(wait_for(wake, s, id));
+    }
+}
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn latest_edit_replaces_pending_snapshot_and_keeps_notice() {
+        let mut state = State::default();
+        let first = state.push(Settings::default(), true);
+        let mut latest = Settings::default();
+        latest.reduced_motion = true;
+        let second = state.push(latest, false);
+        assert!(second > first);
+        let (serial, settings, announce) = state.pending.take().unwrap();
+        assert_eq!(serial, second);
+        assert!(settings.reduced_motion);
+        assert!(announce);
     }
 }

@@ -143,16 +143,90 @@ pub fn restore_window(window: &crate::types::AppWindow) {
     }
 }
 
+/// A title may change between a click and activation (e.g. browser tabs).
+/// Retain the actual HWND/process/thread identity check; title checks still
+/// apply to destructive actions such as close.
+pub fn can_activate_window(window: &crate::types::AppWindow) -> bool {
+    let hwnd = hw(window.hwnd);
+    // SAFETY: Windows validates the handle and writes the owner PID locally.
+    unsafe {
+        let mut owner = 0;
+        IsWindow(hwnd).as_bool()
+            && window.owner_pid != 0
+            && window.owner_thread != 0
+            && GetWindowThreadProcessId(hwnd, Some(&mut owner)) == window.owner_thread
+            && owner == window.owner_pid
+    }
+}
+
 pub fn activate_window(window: &crate::types::AppWindow) {
-    if window_matches(window) {
+    if can_activate_window(window) {
         activate(window.hwnd);
     } else {
         super::winwatch::refresh();
     }
 }
+/// Bring the current desktop's visible app windows forward without minimizing
+/// the foreground window or launching a second process. Restore just one if
+/// every window is minimized. Windows may decline foreground activation.
+pub fn activate_group(windows: &[crate::types::AppWindow], foreground: isize) {
+    let candidates: Vec<_> = windows
+        .iter()
+        .filter(|w| w.current_desktop && can_activate_window(w))
+        .collect();
+    let actual_foreground = unsafe { GetForegroundWindow().0 as isize };
+    let foreground = if actual_foreground != 0 {
+        actual_foreground
+    } else {
+        foreground
+    };
+    // A click on the already-active application leaves its window order alone.
+    if candidates
+        .iter()
+        .any(|w| w.hwnd == foreground && !unsafe { IsIconic(hw(w.hwnd)).as_bool() })
+    {
+        return;
+    }
+    // Recheck minimized state at action time instead of trusting an older snapshot.
+    let preferred = candidates
+        .iter()
+        .copied()
+        .find(|w| !unsafe { IsIconic(hw(w.hwnd)).as_bool() })
+        .or_else(|| candidates.first().copied());
+    if let Some(preferred) = preferred {
+        for window in candidates.iter().rev().filter(|w| w.hwnd != preferred.hwnd) {
+            if unsafe { IsIconic(hw(window.hwnd)).as_bool() } {
+                continue;
+            }
+            // Async, no activation, no forced topmost or geometry changes.
+            let _ = unsafe {
+                SetWindowPos(
+                    hw(window.hwnd),
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                )
+            };
+        }
+        activate_window(preferred);
+    } else if let Some(window) = windows.iter().find(|w| can_activate_window(w)) {
+        // Let Windows decide whether to switch virtual desktops for an
+        // explicitly selected application; do not start another instance.
+        activate_window(window);
+    } else {
+        super::winwatch::refresh();
+    }
+}
+
 pub fn minimize_window(window: &crate::types::AppWindow) {
-    if window_matches(window) {
-        minimize(window.hwnd);
+    if can_activate_window(window) {
+        let hwnd = hw(window.hwnd);
+        if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+            minimize(window.hwnd);
+        }
     } else {
         super::winwatch::refresh();
     }
@@ -169,17 +243,19 @@ pub fn activate(hwnd: isize) {
     unsafe {
         let h = hw(hwnd);
         if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         if !SetForegroundWindow(h).as_bool() {
-            SwitchToThisWindow(h, true);
+            // Respect foreground-lock policy instead of relying on the
+            // unsupported SwitchToThisWindow activation workaround.
+            let _ = FlashWindow(h, true);
         }
     }
 }
 
 pub fn minimize(hwnd: isize) {
     unsafe {
-        let _ = ShowWindow(hw(hwnd), SW_MINIMIZE);
+        let _ = ShowWindowAsync(hw(hwnd), SW_MINIMIZE);
     }
 }
 
@@ -229,16 +305,18 @@ pub fn resolve_lnk(lnk: &Path) -> Option<(PathBuf, String)> {
         let file: IPersistFile = link.cast().ok()?;
         let w = wide(lnk);
         file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
-        let mut buf = [0u16; 1024];
+        let mut buf = vec![0u16; 32768];
         link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let n = buf.iter().position(|&c| c == 0)?;
         if n == 0 {
             return None;
         }
         let target = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
-        let mut ab = [0u16; 1024];
-        let _ = link.GetArguments(&mut ab);
-        let an = ab.iter().position(|&c| c == 0).unwrap_or(0);
+        // Do not launch an executable with silently truncated or unreadable
+        // shortcut arguments (a missing switch may change what the app does).
+        let mut ab = vec![0u16; 32768];
+        link.GetArguments(&mut ab).ok()?;
+        let an = ab.iter().position(|&c| c == 0)?;
         Some((target, String::from_utf16_lossy(&ab[..an])))
     }
 }
