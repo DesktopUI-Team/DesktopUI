@@ -6919,7 +6919,8 @@ impl DockApp {
                         .try_send(wifi::Cmd::Forget { interface, profile })
                         .is_err()
                     {
-                        self.wifi_list.busy = false
+                        self.wifi_list.busy = false;
+                        self.wifi_list.message = Some("Wi-Fi worker unavailable.".into());
                     }
                 }
             }
@@ -6930,6 +6931,7 @@ impl DockApp {
                     self.wifi_list.busy = true;
                     if self.wifi_tx.try_send(wifi::Cmd::Disconnect(id)).is_err() {
                         self.wifi_list.busy = false;
+                        self.wifi_list.message = Some("Wi-Fi worker unavailable.".into());
                     }
                 }
             }
@@ -6941,6 +6943,7 @@ impl DockApp {
                     self.bluetooth_list.busy = true;
                     if self.bluetooth_tx.try_send(bluetooth::Cmd::Pair(id)).is_err() {
                         self.bluetooth_list.busy = false;
+                        self.bluetooth_list.message = Some("Bluetooth worker unavailable.".into());
                     }
                 }
             }
@@ -6951,6 +6954,7 @@ impl DockApp {
                     self.bluetooth_list.busy = true;
                     if self.bluetooth_tx.try_send(bluetooth::Cmd::Unpair(id)).is_err() {
                         self.bluetooth_list.busy = false;
+                        self.bluetooth_list.message = Some("Bluetooth worker unavailable.".into());
                     }
                 }
             }
@@ -9437,6 +9441,7 @@ impl eframe::App for DockApp {
                 self.wifi_list.busy = true;
                 if self.wifi_tx.try_send(wifi::Cmd::Refresh).is_err() {
                     self.wifi_list.busy = false;
+                    self.wifi_list.message = Some("Wi-Fi worker unavailable.".into());
                 }
             }
             if bluetooth_page_open
@@ -9447,6 +9452,7 @@ impl eframe::App for DockApp {
                 self.bluetooth_list.busy = true;
                 if self.bluetooth_tx.try_send(bluetooth::Cmd::Refresh).is_err() {
                     self.bluetooth_list.busy = false;
+                    self.bluetooth_list.message = Some("Bluetooth worker unavailable.".into());
                 }
             }
         }

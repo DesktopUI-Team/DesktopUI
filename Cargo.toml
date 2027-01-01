@@ -1,6 +1,6 @@
 [package]
 name = "DesktopUI"
-version = "0.5.33"
+version = "1.1.1"
 edition = "2021"
 default-run = "DesktopUI"
 

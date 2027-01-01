@@ -2,6 +2,7 @@
 
 ## Control Center connectivity and motion fixes
 - Keep Wi-Fi and Bluetooth radio switches available while their device lists are scanning, and route secondary-panel actions and confirmations through the originating panel.
+- Show an error when connectivity workers cannot accept forget, disconnect, pairing or refresh requests instead of silently dropping the action.
 - Add a Connect action for paired Bluetooth devices that opens Windows Bluetooth settings, where Windows manages generic device connections.
 - Keep motion preferences configurable when animation, reduced-motion or low-resource settings are active; align adaptive effects and battery-related frame limits with their selected settings.
 - Let the Adaptive activity profile follow the active display refresh rate while preserving explicit profile limits and user frame-rate caps.
