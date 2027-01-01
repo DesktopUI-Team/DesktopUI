@@ -16,7 +16,10 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 11;
+
+/// The neutral dark of the glass, so a custom tint starts without a colour cast.
+pub const DEFAULT_TINT: [u8; 3] = [28, 28, 28];
 
 /// Version assumed for a file that has no `version` key at all, i.e. one
 /// written before versioning existed. Without this, serde would fill the gap
@@ -41,6 +44,24 @@ pub const PREVIEW_DELAY_MS: RangeInclusive<u32> = 0..=1500;
 pub const RECENT_LIMIT: RangeInclusive<u8> = 1..=12;
 pub const DOCK_MARGIN: RangeInclusive<f32> = 0.0..=36.0;
 pub const TOOLTIP_SIZE: RangeInclusive<f32> = 11.0..=18.0;
+/// Logical screen points; the native notch follows the monitor's DPI.
+pub const NOTCH_WIDTH: RangeInclusive<u16> = 128..=280;
+pub const NOTCH_HEIGHT: RangeInclusive<u16> = 30..=64;
+pub const NOTCH_MUSIC_EXPANSION: RangeInclusive<u16> = 0..=168;
+pub const NOTCH_SPEED: RangeInclusive<u16> = 50..=180;
+/// Keep native surfaces readable and hit targets visible even at minimum opacity.
+pub const NOTCH_OPACITY: RangeInclusive<u8> = 75..=100;
+const DEFAULT_NOTCH_OPACITY: u8 = 100;
+const DEFAULT_HUB_OPACITY: u8 = 92;
+pub const NOTCH_PANEL_WIDTH: u16 = 448;
+const DEFAULT_NOTCH_WIDTH: u16 = 196;
+const DEFAULT_NOTCH_HEIGHT: u16 = 38;
+const DEFAULT_NOTCH_MUSIC_EXPANSION: u16 = 148;
+const DEFAULT_NOTCH_SPEED: u16 = 100;
+const DEFAULT_NOTCH_BACKGROUND: [u8; 3] = [9, 11, 15];
+const DEFAULT_NOTCH_ACCENT: [u8; 3] = [141, 187, 246];
+const DEFAULT_HUB_TILE: [u8; 3] = [27, 31, 39];
+const DEFAULT_HUB_ACCENT: [u8; 3] = [54, 125, 216];
 /// Unknown refresh rates use a conservative animation budget.
 pub const UNKNOWN_REFRESH_HZ: u32 = 30;
 pub const MAX_REFRESH_HZ: u32 = 1000;
@@ -300,6 +321,316 @@ impl AnimationProfile {
     }
 }
 
+/// Custom window transitions; Off leaves native Windows motion alone.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WindowMotionStyle {
+    #[default]
+    Genie,
+    Scale,
+    Glide,
+    Off,
+}
+
+/// Independent notch/Control Center motion preference. Global accessibility
+/// and low-resource settings can still disable motion entirely.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NotchMotion {
+    #[default]
+    Adaptive,
+    Smooth,
+    Fast,
+    Lightweight,
+    Off,
+    Glide,
+    Spring,
+    Gentle,
+    Crisp,
+}
+
+impl NotchMotion {
+    pub const ALL: [Self; 9] = [
+        Self::Adaptive,
+        Self::Smooth,
+        Self::Fast,
+        Self::Glide,
+        Self::Spring,
+        Self::Gentle,
+        Self::Crisp,
+        Self::Lightweight,
+        Self::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Adaptive => "Adaptive",
+            Self::Smooth => "Smooth",
+            Self::Fast => "Fast",
+            Self::Lightweight => "Lightweight",
+            Self::Off => "Off",
+            Self::Glide => "Glide",
+            Self::Spring => "Spring",
+            Self::Gentle => "Gentle",
+            Self::Crisp => "Crisp",
+        }
+    }
+
+    pub fn speed(self) -> f32 {
+        match self {
+            Self::Fast => 1.4,
+            Self::Lightweight => 1.15,
+            Self::Glide => 0.95,
+            Self::Spring => 1.10,
+            Self::Gentle => 0.78,
+            Self::Crisp => 1.32,
+            _ => 1.0,
+        }
+    }
+
+    /// The caller supplies the already sampled resource condition. No new
+    /// system polling or worker is needed to select the reduced effects.
+    pub fn lightweight(self, constrained: bool) -> bool {
+        self == Self::Lightweight || constrained
+    }
+
+    /// All curves are bounded and monotonic. Spring is critically damped
+    /// (no overshoot), so native input regions never exceed the envelope.
+    pub(crate) fn ease(self, progress: f32) -> f32 {
+        let t = progress.clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        let cubic = t * t * (3.0 - 2.0 * t);
+        let quintic = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        let result = match self {
+            Self::Glide | Self::Lightweight => cubic,
+            Self::Spring => {
+                let damping = 6.0_f32;
+                (1.0 - (1.0 + damping * t) * (-damping * t).exp())
+                    / (1.0 - (1.0 + damping) * (-damping).exp())
+            }
+            Self::Crisp => 1.0 - (1.0 - t).powi(3),
+            Self::Gentle | Self::Smooth | Self::Fast | Self::Adaptive => quintic,
+            Self::Off => t,
+        };
+        result.clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn reveal_ease(self, progress: f32) -> f32 {
+        let t = progress.clamp(0.0, 1.0);
+        if self == Self::Adaptive || self == Self::Smooth || self == Self::Fast {
+            0.65 * (t * t * (3.0 - 2.0 * t)) + 0.35 * self.ease(t)
+        } else {
+            self.ease(t)
+        }
+    }
+}
+
+/// Windows chooses the native Acrylic blur radius. These settings choose
+/// whether to request the real system backdrop, not a fabricated radius.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NotchBlur {
+    #[default]
+    Off,
+    Automatic,
+    Frosted,
+}
+
+impl NotchBlur {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Automatic, Self::Frosted];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Automatic => "Automatic",
+            Self::Frosted => "Frosted",
+        }
+    }
+    pub(crate) fn requested(self, legacy_glass: bool) -> bool {
+        self == Self::Frosted || (self == Self::Automatic && legacy_glass)
+    }
+}
+
+pub(crate) fn notch_opacity_alpha(opacity: u8) -> u8 {
+    let p = opacity.clamp(*NOTCH_OPACITY.start(), *NOTCH_OPACITY.end());
+    ((u16::from(p) * 255 + 50) / 100) as u8
+}
+
+/// Idle activity is independent of media, charging and active countdowns.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NotchIdle {
+    #[default]
+    Controls,
+    Clock,
+    Battery,
+    Minimal,
+}
+impl NotchIdle {
+    pub const ALL: [Self; 4] = [Self::Controls, Self::Clock, Self::Battery, Self::Minimal];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Controls => "Controls",
+            Self::Clock => "Clock",
+            Self::Battery => "Battery",
+            Self::Minimal => "Icon only",
+        }
+    }
+}
+
+/// These are the actual Control Center blocks, ordered top-to-bottom and
+/// left-to-right. Small adjacent blocks share a row when there is room.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HubTile {
+    Media,
+    Wifi,
+    Bluetooth,
+    Notifications,
+    NightLight,
+    Brightness,
+    Volume,
+    Battery,
+    Actions,
+}
+impl HubTile {
+    pub const ALL: [Self; 9] = [
+        Self::Media,
+        Self::Wifi,
+        Self::Bluetooth,
+        Self::Notifications,
+        Self::NightLight,
+        Self::Brightness,
+        Self::Volume,
+        Self::Battery,
+        Self::Actions,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Media => "Now playing",
+            Self::Wifi => "Wi-Fi",
+            Self::Bluetooth => "Bluetooth",
+            Self::Notifications => "Do Not Disturb",
+            Self::NightLight => "Night light",
+            Self::Brightness => "Brightness",
+            Self::Volume => "Volume & audio output",
+            Self::Battery => "Battery",
+            Self::Actions => "Screenshot & Focus Timer",
+        }
+    }
+    pub fn compact(self) -> bool {
+        matches!(
+            self,
+            Self::Wifi | Self::Bluetooth | Self::Notifications | Self::NightLight
+        )
+    }
+    pub fn available(self, s: &Settings) -> bool {
+        match self {
+            Self::Media => s.widget_media,
+            Self::NightLight => s.cc_night_light,
+            Self::Brightness => s.cc_display,
+            Self::Volume => s.cc_sound,
+            Self::Battery => s.widget_battery,
+            _ => true,
+        }
+    }
+}
+
+/// All colors are opaque sRGB. These helpers keep the native color key
+/// out of painted pixels and choose text for any user-selected surface.
+pub(crate) fn opaque_rgb(rgb: [u8; 3]) -> [u8; 3] {
+    if rgb == [0, 0, 0] {
+        [1, 1, 1]
+    } else {
+        rgb
+    }
+}
+
+pub(crate) fn blend_rgb(a: [u8; 3], b: [u8; 3], amount: f32) -> [u8; 3] {
+    let t = amount.clamp(0.0, 1.0);
+    std::array::from_fn(|i| {
+        (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round() as u8
+    })
+}
+
+fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    let linear = |channel: u8| {
+        let c = f32::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+}
+
+pub(crate) fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub(crate) fn readable_rgb(background: [u8; 3]) -> [u8; 3] {
+    let light = [255, 255, 255];
+    let dark = [1, 1, 1];
+    if contrast_ratio(background, light) >= contrast_ratio(background, dark) {
+        light
+    } else {
+        dark
+    }
+}
+
+pub(crate) fn muted_rgb(background: [u8; 3]) -> [u8; 3] {
+    let text = readable_rgb(background);
+    let muted = opaque_rgb(blend_rgb(background, text, 0.80));
+    if contrast_ratio(muted, background) >= 4.5 {
+        muted
+    } else {
+        text
+    }
+}
+
+/// Small non-text indicators should not disappear on a matching background.
+pub(crate) fn visible_accent_rgb(accent: [u8; 3], background: [u8; 3]) -> [u8; 3] {
+    let accent = opaque_rgb(accent);
+    if contrast_ratio(accent, background) >= 3.0 {
+        accent
+    } else {
+        readable_rgb(background)
+    }
+}
+
+/// One bounded geometry model shared by Settings, notch and the panel.
+/// All values are in logical points before monitor DPI conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotchLayout {
+    pub idle_width: f32,
+    pub height: f32,
+    pub media_width: f32,
+    pub hover: bool,
+}
+
+impl NotchLayout {
+    pub fn width(self, hovered: bool, media: bool, activity: bool) -> f32 {
+        let hovered = hovered && self.hover;
+        let width = if media {
+            self.media_width + if hovered { 36.0 } else { 0.0 }
+        } else if activity {
+            self.idle_width + 42.0
+        } else if hovered {
+            self.idle_width + 24.0
+        } else {
+            self.idle_width
+        };
+        width.min(NOTCH_PANEL_WIDTH as f32)
+    }
+
+    pub fn envelope(self) -> f32 {
+        self.width(true, true, false)
+            .max(self.width(true, false, true))
+            .max(self.width(true, false, false))
+    }
+}
+
 /// Rules are keyed by the executable or registered app path, not its display name.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -445,6 +776,16 @@ impl AppearancePreset {
 #[serde(default)]
 pub struct Settings {
     pub launcher_layout: Vec<LauncherTile>,
+    pub launcher_hide_utilities: bool,
+    pub widget_clock: bool,
+    pub widget_battery: bool,
+    pub widget_calendar: bool,
+    pub widget_timer: bool,
+    pub widget_resources: bool,
+    pub widget_media: bool,
+    pub calendar_marks: Vec<String>,
+    pub calendar_notes: std::collections::BTreeMap<String, String>,
+    pub calendar_last_reminder: String,
     pub top_bar_enabled: bool,
     pub top_bar_native_beta: bool,
     pub top_bar_desktop_only: bool,
@@ -461,6 +802,31 @@ pub struct Settings {
     pub top_bar_date: bool,
     pub top_bar_all_displays: bool,
     pub top_bar_fullscreen: bool,
+    pub notch_idle_width: u16,
+    pub notch_height: u16,
+    pub notch_music_expansion: u16,
+    pub notch_hover_expand: bool,
+    pub notch_motion: NotchMotion,
+    pub notch_speed: u16,
+    pub notch_background: [u8; 3],
+    pub notch_accent: [u8; 3],
+    pub notch_opacity: u8,
+    pub notch_blur: NotchBlur,
+    pub notch_idle: NotchIdle,
+    pub notch_charging: bool,
+    pub notch_timer: bool,
+    pub notch_volume: bool,
+    pub notch_artwork: bool,
+    pub notch_artist: bool,
+    pub notch_pause_button: bool,
+    pub hub_tile_order: Vec<HubTile>,
+    pub hub_hidden_tiles: Vec<HubTile>,
+    pub hub_opacity: u8,
+    pub hub_blur: NotchBlur,
+    pub hub_match_notch: bool,
+    pub hub_background: [u8; 3],
+    pub hub_tile: [u8; 3],
+    pub hub_accent: [u8; 3],
     pub cc_airplane: bool,
     pub cc_night_light: bool,
     pub cc_display: bool,
@@ -575,6 +941,8 @@ pub struct Settings {
     pub liquid_glass: bool,
     pub control_center_blur: bool,
     pub dock_style: DockStyle,
+    pub dock_show_settings_app: bool,
+    pub dock_window_counts: bool,
     pub classic_reflections: bool,
     pub launch_bounce: bool,
     pub live_previews: bool,
@@ -595,6 +963,8 @@ pub struct Settings {
     pub battery_saver_mode: bool,
     pub adaptive_glass: bool,
     pub custom_tint: bool,
+    /// Use the custom tint for the Control Center as well as the dock.
+    pub tint_control_center: bool,
     pub tint: [u8; 3],
     pub indicator_style: IndicatorStyle,
     pub notification_bounce: bool,
@@ -615,6 +985,9 @@ pub struct Settings {
     pub application_overview: bool,
     pub double_click_minimize: bool,
     pub minimize_feedback: bool,
+    pub window_motion_style: WindowMotionStyle,
+    /// Explicitly opt in to the session-only native animation override.
+    pub replace_native_window_animation: bool,
     pub remember_display_positions: bool,
     pub display_profiles: Vec<DisplayProfile>,
     pub quick_calculator: bool,
@@ -692,6 +1065,16 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             launcher_layout: Vec::new(),
+            launcher_hide_utilities: true,
+            widget_clock: true,
+            widget_battery: true,
+            widget_calendar: true,
+            widget_timer: true,
+            widget_resources: true,
+            widget_media: true,
+            calendar_marks: Vec::new(),
+            calendar_notes: Default::default(),
+            calendar_last_reminder: String::new(),
             version: SCHEMA_VERSION,
             mode: Mode::Floating,
             icon_size: DEFAULT_ICON_SIZE,
@@ -721,7 +1104,7 @@ impl Default for Settings {
             focus_indicator: true,
             dock_margin: 6.0,
             glass_highlights: 75,
-            glass_depth: 65,
+            glass_depth: 0,
             system_accent_glass: false,
             dynamic_transparency: true,
             tooltip_size: 13.0,
@@ -758,7 +1141,7 @@ impl Default for Settings {
             top_bar_desktop_only: false,
             top_bar_file: true,
             top_bar_media: true,
-            media_on_topbar: false,
+            media_on_topbar: true,
             top_bar_wifi: true,
             top_bar_battery: true,
             top_bar_battery_percent: true,
@@ -767,6 +1150,31 @@ impl Default for Settings {
             top_bar_date: true,
             top_bar_all_displays: true,
             top_bar_fullscreen: false,
+            notch_idle_width: DEFAULT_NOTCH_WIDTH,
+            notch_height: DEFAULT_NOTCH_HEIGHT,
+            notch_music_expansion: DEFAULT_NOTCH_MUSIC_EXPANSION,
+            notch_hover_expand: true,
+            notch_motion: NotchMotion::Adaptive,
+            notch_speed: DEFAULT_NOTCH_SPEED,
+            notch_background: DEFAULT_NOTCH_BACKGROUND,
+            notch_accent: DEFAULT_NOTCH_ACCENT,
+            notch_opacity: DEFAULT_NOTCH_OPACITY,
+            notch_blur: NotchBlur::Off,
+            notch_idle: NotchIdle::Controls,
+            notch_charging: true,
+            notch_timer: true,
+            notch_volume: true,
+            notch_artwork: true,
+            notch_artist: true,
+            notch_pause_button: true,
+            hub_tile_order: HubTile::ALL.to_vec(),
+            hub_hidden_tiles: Vec::new(),
+            hub_opacity: DEFAULT_HUB_OPACITY,
+            hub_blur: NotchBlur::Automatic,
+            hub_match_notch: true,
+            hub_background: DEFAULT_NOTCH_BACKGROUND,
+            hub_tile: DEFAULT_HUB_TILE,
+            hub_accent: DEFAULT_HUB_ACCENT,
             cc_airplane: true,
             cc_night_light: true,
             cc_display: true,
@@ -810,6 +1218,8 @@ impl Default for Settings {
             liquid_glass: true,
             control_center_blur: true,
             dock_style: DockStyle::Modern,
+            dock_show_settings_app: true,
+            dock_window_counts: false,
             classic_reflections: false,
             launch_bounce: true,
             live_previews: true,
@@ -830,7 +1240,8 @@ impl Default for Settings {
             battery_saver_mode: true,
             adaptive_glass: true,
             custom_tint: false,
-            tint: [58, 78, 106],
+            tint_control_center: false,
+            tint: DEFAULT_TINT,
             indicator_style: IndicatorStyle::Automatic,
             notification_bounce: true,
             notification_history: true,
@@ -844,12 +1255,14 @@ impl Default for Settings {
             folder_stack_list: false,
             spring_loaded_folders: false,
             show_recycle_bin: true,
-            show_minimized_windows: false,
+            show_minimized_windows: true,
             show_separators: true,
             task_view_button: true,
             application_overview: true,
-            double_click_minimize: true,
+            double_click_minimize: false,
             minimize_feedback: true,
+            window_motion_style: WindowMotionStyle::Genie,
+            replace_native_window_animation: false,
             remember_display_positions: true,
             display_profiles: vec![],
             quick_calculator: true,
@@ -1143,8 +1556,85 @@ impl Settings {
         }
     }
 
+    /// The compact native window uses a black transparency key. An exact
+    /// black choice must remain an opaque, almost-black pixel instead.
+    pub fn hub_tile_visible(&self, tile: HubTile) -> bool {
+        tile.available(self) && !self.hub_hidden_tiles.contains(&tile)
+    }
+
+    pub fn notch_background_rgb(&self) -> [u8; 3] {
+        opaque_rgb(self.notch_background)
+    }
+
+    pub fn hub_background_rgb(&self) -> [u8; 3] {
+        opaque_rgb(if self.hub_match_notch {
+            self.notch_background
+        } else {
+            self.hub_background
+        })
+    }
+
+    pub fn notch_layout(&self) -> NotchLayout {
+        let width = self
+            .notch_idle_width
+            .clamp(*NOTCH_WIDTH.start(), *NOTCH_WIDTH.end());
+        let additional = self
+            .notch_music_expansion
+            .clamp(*NOTCH_MUSIC_EXPANSION.start(), *NOTCH_MUSIC_EXPANSION.end());
+        let max = NOTCH_PANEL_WIDTH - if self.notch_hover_expand { 36 } else { 0 };
+        NotchLayout {
+            idle_width: f32::from(width),
+            height: f32::from(
+                self.notch_height
+                    .clamp(*NOTCH_HEIGHT.start(), *NOTCH_HEIGHT.end()),
+            ),
+            media_width: f32::from(width.saturating_add(additional).min(max)),
+            hover: self.notch_hover_expand,
+        }
+    }
+
+    pub fn notch_motion_speed(&self) -> f32 {
+        f32::from(
+            self.notch_speed
+                .clamp(*NOTCH_SPEED.start(), *NOTCH_SPEED.end()),
+        ) / 100.0
+            * self.notch_motion.speed()
+    }
+
     pub fn normalize_dock_options(&mut self) {
         self.normalize_topbar_edge();
+        self.notch_idle_width = self
+            .notch_idle_width
+            .clamp(*NOTCH_WIDTH.start(), *NOTCH_WIDTH.end());
+        self.notch_height = self
+            .notch_height
+            .clamp(*NOTCH_HEIGHT.start(), *NOTCH_HEIGHT.end());
+        self.notch_music_expansion = self
+            .notch_music_expansion
+            .clamp(*NOTCH_MUSIC_EXPANSION.start(), *NOTCH_MUSIC_EXPANSION.end());
+        self.notch_speed = self
+            .notch_speed
+            .clamp(*NOTCH_SPEED.start(), *NOTCH_SPEED.end());
+        self.notch_opacity = self
+            .notch_opacity
+            .clamp(*NOTCH_OPACITY.start(), *NOTCH_OPACITY.end());
+        self.hub_opacity = self
+            .hub_opacity
+            .clamp(*NOTCH_OPACITY.start(), *NOTCH_OPACITY.end());
+        let mut order = Vec::with_capacity(HubTile::ALL.len());
+        for tile in self.hub_tile_order.iter().copied().chain(HubTile::ALL) {
+            if !order.contains(&tile) {
+                order.push(tile);
+            }
+        }
+        self.hub_tile_order = order;
+        let mut hidden = Vec::with_capacity(HubTile::ALL.len());
+        for tile in self.hub_hidden_tiles.iter().copied() {
+            if !hidden.contains(&tile) {
+                hidden.push(tile);
+            }
+        }
+        self.hub_hidden_tiles = hidden;
         self.dock_display_count = self.dock_display_count.clamp(1, MAX_DOCK_DISPLAYS);
         self.dock_margin = clamp_finite(self.dock_margin, &DOCK_MARGIN, 6.0);
         self.glass_highlights = self.glass_highlights.min(100);
@@ -1252,6 +1742,11 @@ impl Settings {
         self.app_rules.truncate(128);
     }
 
+    /// The Control Center keeps its own colour unless its tint is asked for.
+    pub fn control_center_tint(&self) -> Option<[u8; 3]> {
+        (self.custom_tint && self.tint_control_center).then_some(self.tint)
+    }
+
     pub fn effective_glass(&self) -> bool {
         self.dock_style == DockStyle::Glass
             || (self.dock_style == DockStyle::Modern && self.liquid_glass)
@@ -1301,6 +1796,12 @@ impl Settings {
         self.reveal_delay_ms = self.reveal_delay_ms.clamp(0, 1500);
         self.notification_bounce_secs = self.notification_bounce_secs.clamp(1, 15);
         self.shortcuts.validate();
+        self.calendar_marks.retain(|date| {
+            date.len() == 10 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        });
+        self.calendar_marks.truncate(3660);
+        self.calendar_notes
+            .retain(|date, note| self.calendar_marks.contains(date) && note.len() <= 4096);
         self.recent_apps.truncate(12);
         self.display_profiles
             .retain(|p| !p.device.is_empty() && p.x.is_finite() && p.y.is_finite());
@@ -1371,6 +1872,15 @@ impl Settings {
             // Mirrored icon slivers belong to the older glossy look.
             self.classic_reflections = false;
         }
+        // v10: the dock has the Control Center's flat glass. Remove the old
+        // default sheen, but keep a depth somebody chose.
+        if self.version < 10 && self.glass_depth == 65 {
+            self.glass_depth = 0;
+        }
+        // v11: the old default tint was blue. Replace it unless it is in use.
+        if self.version < 11 && !self.custom_tint && self.tint == [58, 78, 106] {
+            self.tint = DEFAULT_TINT;
+        }
         if self.intelligent_hide {
             self.avoid_window_overlap = false;
         }
@@ -1431,6 +1941,8 @@ impl Settings {
         self.fullscreen_hide = false;
         self.hide_native_taskbar = false;
         self.animations = false;
+        self.replace_native_window_animation = false;
+        self.exit_on_unresponsive = false;
         self.reduced_motion = true;
         self.personal_file_search = false;
         self.auto_check_updates = false;
@@ -1478,6 +1990,8 @@ impl Settings {
                 next.hide_native_taskbar = false;
                 next.avoid_window_overlap = false;
                 next.window_placement_actions = false;
+                next.replace_native_window_animation = false;
+                next.exit_on_unresponsive = false;
                 next.startup_app_actions = false;
                 next.stack_drop_copy = false;
                 for rule in &mut next.app_rules {
@@ -1711,6 +2225,7 @@ impl Settings {
         next.beta_updates = self.beta_updates;
         next.startup_app_actions = self.startup_app_actions;
         next.window_placement_actions = self.window_placement_actions;
+        next.replace_native_window_animation = self.replace_native_window_animation;
         next.stack_drop_copy = self.stack_drop_copy;
         next.file_drop_focus = self.file_drop_focus;
         next.emergency_restore = self.emergency_restore;
@@ -1881,6 +2396,191 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn notch_theme_round_trips_and_protects_black_color_key() {
+        let old: Settings = toml::from_str("version = 8\n").unwrap();
+        assert_eq!(old.notch_background_rgb(), DEFAULT_NOTCH_BACKGROUND);
+        assert_eq!(old.hub_background_rgb(), DEFAULT_NOTCH_BACKGROUND);
+        assert_eq!(old.notch_opacity, DEFAULT_NOTCH_OPACITY);
+        assert_eq!(old.hub_opacity, DEFAULT_HUB_OPACITY);
+        assert_eq!(old.notch_blur, NotchBlur::Off);
+        assert_eq!(old.hub_blur, NotchBlur::Automatic);
+        let mut custom = Settings {
+            notch_background: [0, 0, 0],
+            notch_accent: [255, 110, 200],
+            hub_background: [235, 241, 255],
+            hub_tile: [255, 255, 255],
+            hub_accent: [20, 60, 100],
+            ..old
+        };
+        assert_eq!(custom.notch_background_rgb(), [1, 1, 1]);
+        assert_eq!(custom.hub_background_rgb(), [1, 1, 1]);
+        custom.hub_match_notch = false;
+        assert_eq!(custom.hub_background_rgb(), [235, 241, 255]);
+        let saved = toml::to_string_pretty(&custom).unwrap();
+        let reloaded: Settings = toml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.notch_background, custom.notch_background);
+        assert_eq!(reloaded.notch_accent, custom.notch_accent);
+        assert_eq!(reloaded.hub_background, custom.hub_background);
+        assert_eq!(reloaded.hub_tile, custom.hub_tile);
+        assert_eq!(reloaded.hub_accent, custom.hub_accent);
+        assert!(!reloaded.hub_match_notch);
+    }
+
+    #[test]
+    fn activity_layout_repairs_duplicates_and_persists_personalization() {
+        let mut settings = Settings {
+            hub_tile_order: vec![HubTile::Volume, HubTile::Volume, HubTile::Wifi],
+            hub_hidden_tiles: vec![HubTile::Battery, HubTile::Battery],
+            notch_idle: NotchIdle::Minimal,
+            notch_artwork: false,
+            notch_charging: false,
+            dock_show_settings_app: false,
+            ..Settings::default()
+        }
+        .validate();
+        assert_eq!(settings.hub_tile_order.len(), HubTile::ALL.len());
+        assert_eq!(
+            &settings.hub_tile_order[..2],
+            &[HubTile::Volume, HubTile::Wifi]
+        );
+        assert_eq!(settings.hub_hidden_tiles, vec![HubTile::Battery]);
+        assert!(!settings.hub_tile_visible(HubTile::Battery));
+        settings.cc_sound = false;
+        assert!(!settings.hub_tile_visible(HubTile::Volume));
+        let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.hub_tile_order, settings.hub_tile_order);
+        assert_eq!(loaded.notch_idle, NotchIdle::Minimal);
+        assert!(!loaded.notch_artwork && !loaded.notch_charging && !loaded.dock_show_settings_app);
+    }
+
+    #[test]
+    fn notch_materials_clamp_and_persist() {
+        let settings = Settings {
+            notch_opacity: 0,
+            hub_opacity: 150,
+            notch_blur: NotchBlur::Frosted,
+            hub_blur: NotchBlur::Off,
+            notch_motion: NotchMotion::Spring,
+            ..Settings::default()
+        }
+        .validate();
+        assert_eq!(settings.notch_opacity, *NOTCH_OPACITY.start());
+        assert_eq!(settings.hub_opacity, 100);
+        assert_eq!(notch_opacity_alpha(0), 191);
+        assert_eq!(notch_opacity_alpha(100), 255);
+        let reloaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(reloaded.notch_blur, NotchBlur::Frosted);
+        assert_eq!(reloaded.hub_blur, NotchBlur::Off);
+        assert_eq!(reloaded.notch_motion, NotchMotion::Spring);
+        assert_eq!(reloaded.notch_opacity, 75);
+        assert_eq!(reloaded.hub_opacity, 100);
+        assert!(!NotchBlur::Off.requested(true));
+        assert!(!NotchBlur::Automatic.requested(false));
+        assert!(NotchBlur::Automatic.requested(true));
+        assert!(NotchBlur::Frosted.requested(false));
+    }
+
+    #[test]
+    fn all_notch_curves_are_bounded_and_monotonic() {
+        for motion in NotchMotion::ALL {
+            let mut previous = 0.0_f32;
+            for step in 0..=1000 {
+                let value = motion.ease(step as f32 / 1000.0);
+                assert!(value >= previous - 0.00001 && value <= 1.0);
+                previous = value;
+            }
+            assert_eq!(motion.ease(0.0), 0.0);
+            assert_eq!(motion.ease(1.0), 1.0);
+            assert_eq!(motion.reveal_ease(0.0), 0.0);
+            assert_eq!(motion.reveal_ease(1.0), 1.0);
+        }
+    }
+
+    #[test]
+    fn arbitrary_theme_colors_keep_text_and_indicators_readable() {
+        for r in (0..=255_u8).step_by(15) {
+            for g in (0..=255_u8).step_by(15) {
+                for b in (0..=255_u8).step_by(15) {
+                    let background = opaque_rgb([r, g, b]);
+                    assert!(contrast_ratio(readable_rgb(background), background) >= 4.5);
+                    assert!(contrast_ratio(muted_rgb(background), background) >= 4.5);
+                    assert!(
+                        contrast_ratio(visible_accent_rgb(background, background), background)
+                            >= 3.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notch_preferences_default_clamp_and_round_trip() {
+        let old: Settings = toml::from_str("version = 8\n").unwrap();
+        let defaults = old.notch_layout();
+        assert_eq!(
+            (
+                defaults.idle_width,
+                defaults.height,
+                defaults.media_width,
+                defaults.envelope()
+            ),
+            (196.0, 38.0, 344.0, 380.0)
+        );
+        assert_eq!(old.notch_motion, NotchMotion::Adaptive);
+        let mut settings = Settings {
+            notch_idle_width: 0,
+            notch_height: u16::MAX,
+            notch_music_expansion: u16::MAX,
+            notch_hover_expand: false,
+            notch_motion: NotchMotion::Fast,
+            notch_speed: u16::MAX,
+            ..Settings::default()
+        }
+        .validate();
+        assert_eq!(settings.notch_idle_width, *NOTCH_WIDTH.start());
+        assert_eq!(settings.notch_height, *NOTCH_HEIGHT.end());
+        assert_eq!(settings.notch_music_expansion, *NOTCH_MUSIC_EXPANSION.end());
+        assert_eq!(settings.notch_speed, *NOTCH_SPEED.end());
+        settings.notch_idle_width = 246;
+        settings.notch_height = 46;
+        let encoded = toml::to_string_pretty(&settings).unwrap();
+        let reloaded: Settings = toml::from_str(&encoded).unwrap();
+        assert_eq!(reloaded.notch_layout(), settings.notch_layout());
+        assert_eq!(reloaded.notch_motion, NotchMotion::Fast);
+        assert_eq!(reloaded.notch_speed, settings.notch_speed);
+        assert_eq!(
+            reloaded.notch_layout().width(true, true, false),
+            reloaded.notch_layout().width(false, true, false)
+        );
+    }
+
+    #[test]
+    fn notch_layout_never_outgrows_control_center_and_profiles_respect_pressure() {
+        for width in *NOTCH_WIDTH.start()..=*NOTCH_WIDTH.end() {
+            for added in [0, 42, 148, *NOTCH_MUSIC_EXPANSION.end()] {
+                for hover in [false, true] {
+                    let settings = Settings {
+                        notch_idle_width: width,
+                        notch_music_expansion: added,
+                        notch_hover_expand: hover,
+                        ..Settings::default()
+                    };
+                    let layout = settings.notch_layout();
+                    assert!(layout.media_width >= layout.idle_width);
+                    assert!(layout.envelope() <= f32::from(NOTCH_PANEL_WIDTH));
+                    assert!(layout.envelope() >= layout.idle_width);
+                }
+            }
+        }
+        assert!(NotchMotion::Adaptive.lightweight(true));
+        assert!(!NotchMotion::Adaptive.lightweight(false));
+        assert!(NotchMotion::Lightweight.lightweight(false));
+        assert!(NotchMotion::Smooth.lightweight(true));
+        assert!(NotchMotion::Spring.lightweight(true));
+        assert!(NotchMotion::Fast.speed() > NotchMotion::Smooth.speed());
+    }
+
     /// A unique scratch directory removed on drop, even if the test panics.
     struct TempDir(PathBuf);
     impl TempDir {
@@ -1965,6 +2665,33 @@ mod tests {
     }
 
     #[test]
+    fn window_motion_style_and_notch_volume_round_trip() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.window_motion_style,
+            super::WindowMotionStyle::Genie
+        );
+        settings.window_motion_style = super::WindowMotionStyle::Glide;
+        settings.notch_volume = false;
+        let text = toml::to_string(&settings).unwrap();
+        let loaded: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(loaded.window_motion_style, super::WindowMotionStyle::Glide);
+        assert!(!loaded.notch_volume);
+    }
+
+    #[test]
+    fn native_animation_replacement_is_opt_in_and_safe_mode_disables_it() {
+        let mut settings = Settings::default();
+        assert!(!settings.replace_native_window_animation);
+        settings.replace_native_window_animation = true;
+        let saved = toml::to_string(&settings).unwrap();
+        let mut restored: Settings = toml::from_str(&saved).unwrap();
+        assert!(restored.replace_native_window_animation);
+        restored.apply_safe_mode();
+        assert!(!restored.replace_native_window_animation);
+    }
+
+    #[test]
     fn imported_profile_cannot_enable_sensitive_permissions() {
         let current = Settings {
             lock_dock_layout: true,
@@ -1975,6 +2702,7 @@ mod tests {
             startup_app_actions: true,
             stack_drop_copy: true,
             window_placement_actions: true,
+            replace_native_window_animation: true,
             app_rules: vec![AppRule {
                 app: "app.exe".into(),
                 accept_files: true,
@@ -1987,6 +2715,7 @@ mod tests {
         assert_eq!(restored.mode, Mode::Floating);
         assert!(restored.lock_dock_layout);
         assert!(!restored.startup_app_actions && !restored.stack_drop_copy);
+        assert!(!restored.replace_native_window_animation);
         assert!(
             !restored.app_rules[0].accept_files && !restored.app_rules[0].restore_window_on_open
         );
@@ -2040,6 +2769,39 @@ path='C:\Example.exe'
         // Turning it off afterwards is remembered.
         assert!(!load("version = 9\nliquid_glass = false").effective_glass());
         assert!(Settings::default().effective_glass());
+    }
+
+    #[test]
+    fn default_glass_sheen_is_removed_once() {
+        let depth = |text: &str| {
+            let s: Settings = toml::from_str(text).unwrap();
+            s.validate().glass_depth
+        };
+        assert_eq!(depth("version = 9\nglass_depth = 65"), 0);
+        assert_eq!(depth("version = 9\nglass_depth = 40"), 40);
+        assert_eq!(depth("version = 10\nglass_depth = 65"), 65);
+        assert_eq!(Settings::default().glass_depth, 0);
+    }
+
+    #[test]
+    fn unused_blue_default_tint_becomes_neutral() {
+        let tint = |text: &str| {
+            let s: Settings = toml::from_str(text).unwrap();
+            s.validate().tint
+        };
+        assert_eq!(tint("version = 10\ntint = [58, 78, 106]"), DEFAULT_TINT);
+        let used = "version = 10\ncustom_tint = true\ntint = [58, 78, 106]";
+        assert_eq!(tint(used), [58, 78, 106]);
+        assert_eq!(tint("version = 10\ntint = [90, 20, 20]"), [90, 20, 20]);
+        let mut s = Settings::default();
+        assert!(!s.custom_tint && s.control_center_tint().is_none());
+        s.custom_tint = true;
+        assert!(
+            s.control_center_tint().is_none(),
+            "the dock alone by default"
+        );
+        s.tint_control_center = true;
+        assert_eq!(s.control_center_tint(), Some(DEFAULT_TINT));
     }
 
     #[test]

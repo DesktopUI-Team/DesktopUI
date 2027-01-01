@@ -1,4 +1,5 @@
-//! A bounded, reusable child process for read-only Shell queries.
+//! Bounded, reusable child processes for Shell operations. Read-only queries
+//! and explicit application launches have separate protocols and CLI modes.
 //! A stuck COM extension is isolated from the main process. Only our own child
 //! is stopped on timeout; no user applications or Explorer are terminated.
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,7 @@ use std::{
     io::{Read, Write},
     os::windows::process::CommandExt,
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -74,27 +75,43 @@ fn write_frame(writer: &mut impl Write, body: &[u8], max: usize) -> std::io::Res
 
 struct ChildWorker {
     child: Child,
-    input: ChildStdin,
+    input: mpsc::SyncSender<Vec<u8>>,
     replies: mpsc::Receiver<Vec<u8>>,
 }
 impl ChildWorker {
-    fn start() -> std::io::Result<Self> {
+    fn start(launch_only: bool) -> std::io::Result<Self> {
         let mut child = Command::new(std::env::current_exe()?)
-            .arg("--read-only-shell-worker")
+            .arg(if launch_only {
+                "--application-launch-worker"
+            } else {
+                "--read-only-shell-worker"
+            })
             .arg(std::process::id().to_string())
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let input = child
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::other("Missing shell worker input"))?;
-        let mut output = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("Missing shell worker output"))?;
+        let Some(mut input) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("Missing shell worker input"));
+        };
+        let Some(mut output) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("Missing shell worker output"));
+        };
+        // Include a potentially blocked pipe write inside the request deadline.
+        // Killing our child on timeout closes the pipe and releases the writer.
+        let (requests, pending) = mpsc::sync_channel::<Vec<u8>>(1);
+        std::thread::spawn(move || {
+            while let Ok(body) = pending.recv() {
+                if write_frame(&mut input, &body, MAX_REQUEST).is_err() {
+                    break;
+                }
+            }
+        });
         let (tx, replies) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             while let Ok(frame) = read_frame(&mut output, MAX_REPLY) {
@@ -105,7 +122,7 @@ impl ChildWorker {
         });
         Ok(Self {
             child,
-            input,
+            input: requests,
             replies,
         })
     }
@@ -142,10 +159,10 @@ impl Worker {
         }
         status.store(1, Ordering::Relaxed);
         if self.child.is_none() {
-            self.child = ChildWorker::start().ok();
+            self.child = ChildWorker::start(false).ok();
         }
         let reply = self.child.as_mut().and_then(|worker| {
-            write_frame(&mut worker.input, &body, MAX_REQUEST).ok()?;
+            worker.input.try_send(body).ok()?;
             let body = worker.replies.recv_timeout(timeout).ok()?;
             serde_json::from_slice(&body).ok()
         });
@@ -169,6 +186,133 @@ impl Worker {
             .store(0, Ordering::Relaxed);
         }
     }
+}
+
+/// Separate protocol: the read-only helper cannot deserialize launch jobs.
+#[derive(Serialize, Deserialize)]
+struct LaunchRequest {
+    target: PathBuf,
+    args: String,
+}
+#[derive(Serialize, Deserialize)]
+struct LaunchReply {
+    error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct LaunchWorker {
+    child: Option<ChildWorker>,
+}
+impl LaunchWorker {
+    pub(crate) fn request(
+        &mut self,
+        target: &std::path::Path,
+        args: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let body = serde_json::to_vec(&LaunchRequest {
+            target: target.to_owned(),
+            args: args.into(),
+        })?;
+        anyhow::ensure!(
+            body.len() <= MAX_REQUEST,
+            "Application launch request exceeds its size limit."
+        );
+        if self.child.is_none() {
+            self.child = Some(ChildWorker::start(true)?);
+        }
+        let reply = self.child.as_mut().and_then(|worker| {
+            worker.input.try_send(body).ok()?;
+            let bytes = worker.replies.recv_timeout(timeout).ok()?;
+            serde_json::from_slice::<LaunchReply>(&bytes).ok()
+        });
+        match reply {
+            Some(LaunchReply { error: None }) => Ok(()),
+            Some(LaunchReply { error: Some(error) }) => anyhow::bail!("{error}"),
+            None => {
+                // Never repeat a possibly completed ShellExecute request. Only
+                // our isolated helper is stopped, not the launched application.
+                self.child = None;
+                anyhow::bail!("Windows did not confirm the launch in time. Check open windows before retrying.")
+            }
+        }
+    }
+    pub(crate) fn release(&mut self) {
+        self.child = None;
+    }
+}
+
+/// Validate the executable of the original parent using its retained process
+/// handle. This is a local, same-user worker protocol, not an elevation path.
+fn monitor_launch_parent(pid: u32) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::PWSTR;
+    let parent = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )?
+    };
+    let expected = std::env::current_exe();
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            parent,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    let matches = queried.is_ok()
+        && length > 0
+        && length as usize <= buffer.len()
+        && expected.is_ok_and(|exe| {
+            crate::types::key_of(&exe)
+                == crate::types::key_of(&PathBuf::from(std::ffi::OsString::from_wide(
+                    &buffer[..length as usize],
+                )))
+        });
+    if !matches {
+        let _ = unsafe { CloseHandle(parent) };
+        anyhow::bail!("Invalid application launch worker parent");
+    }
+    let value = parent.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let parent = windows::Win32::Foundation::HANDLE(value as *mut _);
+        let _ = WaitForSingleObject(parent, INFINITE);
+        let _ = CloseHandle(parent);
+        std::process::exit(0);
+    });
+    Ok(())
+}
+
+/// Only explicit launch requests from the parent are processed. The helper
+/// never starts the dock, loads its settings, or changes Windows integration.
+pub(crate) fn serve_launch(pid: u32) -> anyhow::Result<()> {
+    monitor_launch_parent(pid)?;
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    anyhow::ensure!(initialized, "Shell COM unavailable");
+    let result = (|| -> anyhow::Result<()> {
+        let mut input = std::io::stdin().lock();
+        let mut output = std::io::stdout().lock();
+        while let Ok(frame) = read_frame(&mut input, MAX_REQUEST) {
+            let request: LaunchRequest = serde_json::from_slice(&frame)?;
+            // launch() revalidates target and arguments and never uses runas.
+            let reply = LaunchReply {
+                error: super::launcher::launch(&request.target, &request.args)
+                    .err()
+                    .map(|error| error.to_string()),
+            };
+            write_frame(&mut output, &serde_json::to_vec(&reply)?, MAX_REPLY)?;
+        }
+        Ok(())
+    })();
+    unsafe {
+        CoUninitialize();
+    }
+    result
 }
 
 /// Executed before normal startup, mutex acquisition, logging, or any desktop

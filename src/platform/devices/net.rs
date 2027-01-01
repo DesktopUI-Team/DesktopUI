@@ -257,7 +257,7 @@ impl WlanClient {
                 continue;
             }
             if let Some(info) = self.connection(&iface.InterfaceGuid) {
-                if best.as_ref().map_or(true, |b| info.signal > b.signal) {
+                if best.as_ref().is_none_or(|b| info.signal > b.signal) {
                     best = Some(info);
                 }
             }
@@ -430,7 +430,7 @@ fn run(bus: Sender<Event>) {
         let state = probe.query();
         if last_sent
             .as_ref()
-            .map_or(true, |prev| significant(prev, &state))
+            .is_none_or(|prev| significant(prev, &state))
         {
             // A failed send just means nobody is listening yet; keep the old
             // baseline so the next wake-up retries.

@@ -19,7 +19,7 @@ pub(super) struct SecondaryDock {
     last_rect: Option<RECT>,
     last_diameter: Option<i32>,
     acrylic: appearance::AcrylicBackdrop,
-    length: Spring,
+    motion_at: Option<Instant>,
     icon_check: Option<Instant>,
     icon_offset: Option<(usize, usize)>,
     reveal_at: Option<Instant>,
@@ -38,7 +38,7 @@ impl Default for SecondaryDock {
             last_rect: None,
             last_diameter: None,
             acrylic: Default::default(),
-            length: Spring::at(0.0),
+            motion_at: None,
             icon_check: None,
             icon_offset: None,
             reveal_at: None,
@@ -46,9 +46,165 @@ impl Default for SecondaryDock {
     }
 }
 
+/// One optional, non-interactive native backdrop per visible notch. The
+/// root drops these on display removal, fullscreen, safe mode and exit.
+#[derive(Default)]
+pub(super) struct NotchBackdrop {
+    acrylic: appearance::AcrylicBackdrop,
+    geometry: Option<(
+        RECT,
+        (i32, i32, i32, i32),
+        u32,
+        Vec<crate::geometry::HitRegion>,
+    )>,
+    attempt: Option<(isize, Instant)>,
+}
+impl NotchBackdrop {
+    pub(super) fn hide(&mut self) {
+        if self.acrylic.active() {
+            self.acrylic.hide();
+            self.attempt = None;
+        }
+    }
+    pub(super) fn sync(
+        &mut self,
+        hwnd: HWND,
+        place: RECT,
+        bounds: (i32, i32, i32, i32),
+        scale: f32,
+        light: bool,
+    ) {
+        let changed = self
+            .geometry
+            .as_ref()
+            .is_none_or(|(r, b, dpi, _)| *r != place || *b != bounds || *dpi != scale.to_bits());
+        if changed {
+            self.geometry = Some((
+                place,
+                bounds,
+                scale.to_bits(),
+                top_bar::notch_regions(bounds, scale),
+            ));
+            self.attempt = None;
+        }
+        let retry = self
+            .attempt
+            .is_none_or(|(h, at)| h != hwnd.0 as isize || at.elapsed() >= Duration::from_secs(2));
+        // The native helper still checks that the backdrop is immediately
+        // behind the renderer, and never fights another application's z-order.
+        if self.acrylic.active() || retry {
+            if let Some((_, _, _, regions)) = self.geometry.as_ref() {
+                self.acrylic.show_shaped(
+                    hwnd,
+                    place.left,
+                    place.top,
+                    place.right - place.left,
+                    place.bottom - place.top,
+                    regions,
+                    light,
+                );
+                self.attempt = Some((hwnd.0 as isize, Instant::now()));
+            }
+        }
+    }
+}
+
+/// A finite, timestamp-driven reveal. Missed frames do not slow the
+/// animation down, and reversing direction starts at the current position.
+#[derive(Clone, Copy)]
+struct HubReveal {
+    from: f32,
+    target: f32,
+    started: Instant,
+    duration: Duration,
+    profile: crate::settings::NotchMotion,
+}
+
+impl HubReveal {
+    fn at(value: f32, now: Instant) -> Self {
+        Self {
+            from: value,
+            target: value,
+            started: now,
+            duration: Duration::ZERO,
+            profile: crate::settings::NotchMotion::Adaptive,
+        }
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= self.duration {
+            return self.target;
+        }
+        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let ease = self.profile.reveal_ease(t);
+        (self.from + (self.target - self.from) * ease).clamp(0.0, 1.0)
+    }
+
+    fn moving(&self, now: Instant) -> bool {
+        self.from != self.target && now.saturating_duration_since(self.started) < self.duration
+    }
+
+    fn retarget(
+        &mut self,
+        target: f32,
+        now: Instant,
+        animate: bool,
+        speed: f32,
+        profile: crate::settings::NotchMotion,
+    ) {
+        let current = self.value(now);
+        if !animate {
+            if self.target != target || current != target {
+                *self = Self::at(target, now);
+            }
+        } else if self.target != target {
+            let distance = (target - current).abs();
+            if distance < 0.001 {
+                *self = Self::at(target, now);
+                return;
+            }
+            let base_ms = if target > current {
+                320.0_f32
+            } else {
+                270.0_f32
+            };
+            let duration = Duration::from_millis(
+                ((base_ms * distance.sqrt()).max(100.0) / speed.max(0.5))
+                    .round()
+                    .max(55.0) as u64,
+            );
+            *self = Self {
+                from: current,
+                target,
+                started: now,
+                duration,
+                profile,
+            };
+        }
+    }
+
+    fn glass_delay(&self, now: Instant) -> Duration {
+        (self.duration + Duration::from_millis(140))
+            .saturating_sub(now.saturating_duration_since(self.started))
+    }
+
+    fn handoff_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= self.duration + Duration::from_millis(300)
+    }
+}
+
 pub(super) struct SecondaryPanel {
     device: String,
     topbar: bool,
+    hub: bool,
+    closing: bool,
+    reveal: HubReveal,
+    reveal_sample: Option<(Instant, f32)>,
+    hub_placement: Option<(isize, RECT, Instant)>,
+    hub_glass_attempt: Option<(isize, RECT, Instant)>,
+    hub_glass_regions: Option<(RECT, u32, Vec<crate::geometry::HitRegion>)>,
+    reveal_region: Option<(isize, crate::geometry::HitRegion)>,
     acrylic: appearance::AcrylicBackdrop,
     page: Page,
     input: PanelInput,
@@ -59,9 +215,36 @@ pub(super) struct SecondaryPanel {
     // Actual foreground after the first correctly placed TopBar popup frame.
     // The native status bar itself deliberately never takes keyboard focus.
     topbar_foreground: Option<isize>,
+    region: Option<(HWND, crate::geometry::HitRegion)>,
+    /// As `panel_offset` and `panel_drag` on the main display.
+    offset: Vec2,
 }
 
 impl SecondaryPanel {
+    pub(super) fn is_activity_hub(&self) -> bool {
+        self.hub
+    }
+    pub(super) fn is_open_page(&self, page: Page) -> bool {
+        self.page == page && !self.closing
+    }
+    pub(super) fn clear_radio_input(&mut self, page: Page) {
+        if self.page == page {
+            self.input.clear_sensitive();
+        }
+    }
+    pub(super) fn matches_hub_window(&self, owner: isize) -> bool {
+        self.hub && self.reveal_region.is_some_and(|(h, _)| h == owner)
+    }
+    pub(super) fn close_activity_hub(&mut self) {
+        if self.hub {
+            self.closing = true;
+        }
+    }
+    /// The idle notch is allowed to render behind the final collapsed frame,
+    /// so it is ready before the expanded viewport is retired.
+    fn hub_handoff(&self, now: Instant) -> bool {
+        self.hub && self.closing && self.reveal.target == 0.0 && !self.reveal.moving(now)
+    }
     pub(super) fn is_launcher(&self) -> bool {
         self.page == Page::Launcher
     }
@@ -69,6 +252,9 @@ impl SecondaryPanel {
 
 impl Drop for SecondaryPanel {
     fn drop(&mut self) {
+        if self.hub {
+            platform::clickaway::set_hub(None);
+        }
         if self.topbar {
             let title = format!("DesktopUI TopBar panel {}", self.device);
             if let Some(hwnd) = appearance::owned_viewport(&title) {
@@ -113,6 +299,28 @@ fn physical_rect(r: Rect, origin: RECT, scale: f32) -> RECT {
         bottom: origin.top + (r.bottom() * scale).round() as i32,
     }
 }
+fn hub_reveal_region(
+    pw: i32,
+    ph: i32,
+    scale: f32,
+    base_width: i32,
+    base_height: i32,
+    progress: f32,
+) -> crate::geometry::HitRegion {
+    let progress = progress.clamp(0.0, 1.0);
+    let min_width = base_width.clamp(1, pw.max(1));
+    let min_height = base_height.clamp(1, ph.max(1));
+    let sw = (min_width as f32 + (pw - min_width) as f32 * progress).round() as i32;
+    let sh = (min_height as f32 + (ph - min_height) as f32 * progress).round() as i32;
+    let l = (pw - sw) / 2;
+    crate::geometry::HitRegion {
+        bounds: (l, 0, l + sw, sh),
+        diameter: ((2.0 * controls::QUICK_RADIUS * scale).round() as i32)
+            .min(sh)
+            .min(sw),
+    }
+}
+
 fn viewport_builder(title: &str, r: RECT, scale: f32) -> ViewportBuilder {
     ViewportBuilder::default()
         .with_title(title)
@@ -123,6 +331,33 @@ fn viewport_builder(title: &str, r: RECT, scale: f32) -> ViewportBuilder {
         .with_always_on_top()
         .with_taskbar(false)
         .with_resizable(false)
+}
+
+// The TopBar popup must retain per-pixel alpha too: an opaque HWND hides
+// the separate native backdrop even when egui paints translucent colours.
+#[cfg(test)]
+fn panel_viewport_builder(title: &str, r: RECT, scale: f32, topbar: bool) -> ViewportBuilder {
+    let builder = viewport_builder(title, r, scale).with_active(!topbar);
+    if topbar {
+        builder.with_visible(false)
+    } else {
+        builder
+    }
+}
+
+fn panel_radius(page: Page) -> f32 {
+    match page {
+        Page::Quick => controls::QUICK_RADIUS,
+        Page::Launcher => 0.0,
+        _ => controls::PANEL_RADIUS,
+    }
+}
+
+fn panel_hit_region(page: Page, r: RECT, scale: f32) -> crate::geometry::HitRegion {
+    crate::geometry::HitRegion {
+        bounds: (0, 0, r.right - r.left, r.bottom - r.top),
+        diameter: (2.0 * panel_radius(page) * scale).round() as i32,
+    }
 }
 
 fn hit_button(ui: &Ui, rect: Rect, id: Id, label: &str, fg: Color32) -> Response {
@@ -252,11 +487,11 @@ impl DockApp {
                         .show(child, |ui| {
                             let r = child.screen_rect().shrink(1.0);
                             let painter = ui.painter();
-                            painter.rect_filled(r, 18.0, Color32::from_rgb(26, 30, 40));
+                            painter.rect_filled(r, 18.0, Color32::from_gray(28));
                             painter.rect_stroke(
                                 r,
                                 18.0,
-                                Stroke::new(1.0_f32, Color32::from_rgb(83, 130, 207)),
+                                Stroke::new(1.0_f32, Color32::from_gray(140)),
                             );
                             painter.text(
                                 r.center() - vec2(0.0, 13.0),
@@ -313,10 +548,27 @@ impl DockApp {
             .settings
             .per_display_windows
             .then_some(mon.handle.0 as isize);
+        let motion = self.settings.animations
+            && !self.gaming_active
+            && !self.settings.low_resource_mode
+            && !self.motion_reduced()
+            && !(self.settings.battery_saver_mode && self.power.battery_saver);
+        let interval = self.animation_interval();
+        let now = Instant::now();
+        let dt = crate::dock_features::motion_dt(
+            state
+                .motion_at
+                .replace(now)
+                .map_or(1.0 / 60.0, |at| now.duration_since(at).as_secs_f32()),
+            self.settings.animation_speed * self.settings.animation_profile.speed(),
+        );
+        let resize = motion && self.settings.smooth_dock_resize && !state.visibility.hidden;
         // Unchanged snapshots and settings reuse the same per-display model.
         if state.generation != Some(self.dock_model_generation) || state.filter != filter {
             let desired = self.desired(&mut state.order, filter, false, Some(slot as u8 + 2));
             state.icon_check = None;
+            let initial = state.generation.is_none() || state.filter != filter;
+            let old_keys: Vec<_> = state.items.iter().map(|item| item.key.clone()).collect();
             let mut old: std::collections::HashMap<_, _> = std::mem::take(&mut state.items)
                 .into_iter()
                 .map(|item| (item.key.clone(), item))
@@ -324,17 +576,33 @@ impl DockApp {
             state.items = desired
                 .into_iter()
                 .map(|d| {
-                    let mut item = old.remove(&d.key).unwrap_or_else(|| AnimItem::new(&d.key));
+                    let mut item = old.remove(&d.key).unwrap_or_else(|| {
+                        let mut item = AnimItem::new(&d.key);
+                        if initial || !resize || !self.settings.animate_icon_entrance {
+                            item.presence = Spring::at(1.0);
+                        }
+                        item
+                    });
                     item.apply(d);
                     item.cache_appearance(&self.settings);
-                    item.presence = Spring::at(1.0);
+                    item.alive = true;
                     item
                 })
                 .collect();
+            if resize && !initial && self.settings.animate_icon_exit {
+                for (index, key) in old_keys.iter().enumerate() {
+                    if let Some(mut item) = old.remove(key) {
+                        item.alive = false;
+                        item.running = false;
+                        item.windows.clear();
+                        let at = index.min(state.items.len());
+                        state.items.insert(at, item);
+                    }
+                }
+            }
             state.generation = Some(self.dock_model_generation);
             state.filter = filter;
         }
-        let items = &state.items;
         let glass = profile.glass.unwrap_or(self.settings.effective_glass());
         let icon = profile.icon_size.unwrap_or(self.settings.icon_size).clamp(
             *crate::settings::ICON_SIZE.start(),
@@ -347,11 +615,10 @@ impl DockApp {
         } else {
             screen.width()
         };
-        let fixed = if self.settings.dedicated_tray {
-            3.0
-        } else {
-            2.0
-        };
+        let show_settings = self.dock_settings_visible();
+        let fixed = 1.0
+            + f32::from(u8::from(show_settings))
+            + f32::from(u8::from(self.settings.dedicated_tray));
         let clock_width = if !self.settings.top_bar_enabled && self.settings.show_clock && !vertical
         {
             76.0
@@ -364,35 +631,38 @@ impl DockApp {
             .floor()
             .max(0.0)) as usize;
         let capacity = capacity.min(60);
-        state.offset = state.offset.min(items.len().saturating_sub(capacity));
-        let target_count = capacity.min(items.len());
-        let target_length =
-            (fixed * step + target_count as f32 * step + clock_width + 16.0).min(axis - 12.0);
-        let motion = self.settings.animations
-            && !self.gaming_active
-            && !self.settings.low_resource_mode
-            && !self.motion_reduced()
-            && !(self.settings.battery_saver_mode && self.power.battery_saver);
-        let animate_length = motion && self.settings.smooth_dock_resize && !state.visibility.hidden;
-        if animate_length && state.length.v > 0.0 {
-            let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-            let speed = self.settings.animation_speed * self.settings.animation_profile.speed();
-            if state
-                .length
-                .step(target_length, dt, 130.0 * speed * speed, 1.0)
-            {
-                ctx.request_repaint_after(self.animation_interval());
+        state.offset = state.offset.min(state.items.len().saturating_sub(capacity));
+        let range = state.offset..(state.offset + capacity).min(state.items.len());
+        let mut resizing = false;
+        for (index, item) in state.items.iter_mut().enumerate() {
+            let target = if item.alive { 1.0 } else { 0.0 };
+            if resize && range.contains(&index) {
+                resizing |= item.presence.step(target, dt, 360.0);
+            } else {
+                item.presence = Spring::at(target);
+                if !range.contains(&index) || !motion {
+                    item.zoom = 1.0;
+                    item.lift = 0.0;
+                    item.hot = 0.0;
+                }
             }
-        } else {
-            state.length = Spring::at(target_length);
         }
-        let minimum = (fixed * step + clock_width + 16.0).min(target_length);
-        let length = state.length.v.clamp(minimum, axis - 12.0);
-        // Do not expose controls outside the animated visible footprint.
-        let count = (((length + 0.5 - fixed * step - clock_width - 16.0) / step)
-            .floor()
-            .max(0.0) as usize)
-            .min(target_count);
+        state
+            .items
+            .retain(|item| item.alive || item.presence.v > 0.0);
+        state.offset = state.offset.min(state.items.len().saturating_sub(capacity));
+        let count = capacity.min(state.items.len().saturating_sub(state.offset));
+        let app_span: f32 = state
+            .items
+            .iter()
+            .skip(state.offset)
+            .take(count)
+            .map(|item| item.presence.v.clamp(0.0, 1.0))
+            .sum();
+        let length = (fixed * step + app_span * step + clock_width + 16.0).min(axis - 12.0);
+        if resizing {
+            ctx.request_repaint_after(interval);
+        }
         let (x, y) = edge.anchor(profile.alignment);
         let mut layout = crate::geometry::dock_rect_margin(
             screen,
@@ -422,11 +692,11 @@ impl DockApp {
                 && r.bottom > initial_place.top
         });
         let fullscreen = fg.is_some_and(|(r, zoomed)| {
-            !zoomed
-                && (r.left - mon.full.left).abs() <= 3
-                && (r.right - mon.full.right).abs() <= 3
-                && (r.top - mon.full.top).abs() <= 3
-                && (r.bottom - mon.full.bottom).abs() <= 3
+            (!zoomed || self.foreground_borderless)
+                && crate::dock_features::covers_display(
+                    [r.left, r.top, r.right, r.bottom],
+                    [mon.full.left, mon.full.top, mon.full.right, mon.full.bottom],
+                )
         });
         let name = mon.identity();
         let local_panel = self
@@ -441,7 +711,9 @@ impl DockApp {
         state.visibility.update(
             VisibilityInput {
                 overlap: self.settings.intelligent_hide && overlap,
-                fullscreen: ((self.settings.fullscreen_hide || self.settings.focus_profile == 2)
+                fullscreen: ((self.settings.fullscreen_hide
+                    || self.settings.gaming_optimization
+                    || self.settings.focus_profile == 2)
                     && fullscreen)
                     || cursor_elsewhere,
                 at_edge: cursor.is_some_and(|p| {
@@ -495,10 +767,20 @@ impl DockApp {
         }
         let place = physical_rect(layout, work, scale);
         if state.visibility.hidden {
-            state.length = Spring::at(target_length);
+            state.items.retain(|item| item.alive);
+            for item in &mut state.items {
+                item.presence = Spring::at(1.0);
+                item.zoom = 1.0;
+                item.lift = 0.0;
+                item.hot = 0.0;
+                item.focus = 0.0;
+                item.run_mark = 0.0;
+            }
+            state.motion_at = None;
             state.acrylic.hide();
             state.preview.dismiss();
         }
+        let items = &mut state.items;
 
         // Only visible app artwork is requested; the existing worker/cache is
         // shared with the primary dock rather than spawned for each monitor.
@@ -559,13 +841,18 @@ impl DockApp {
                         let fg = if light {
                             Color32::from_gray(30)
                         } else {
-                            Color32::from_gray(235)
+                            Color32::WHITE
                         };
                         let radius = crate::geometry::dock_corner_radius(
                             r,
                             self.settings.effective_roundness(),
                         );
-                        painter.rect_filled(r, radius, fill);
+                        let studio = self.settings.dock_style == DockStyle::Modern;
+                        if studio {
+                            controls::paint_studio_dock(painter, r, radius, fill, light);
+                        } else {
+                            painter.rect_filled(r, radius, fill);
+                        }
                         if glass {
                             controls::glass_surface(
                                 painter,
@@ -576,7 +863,10 @@ impl DockApp {
                                 self.settings.glass_depth,
                                 vertical,
                             );
-                            if self.settings.directional_glass && motion {
+                            if self.settings.directional_glass
+                                && motion
+                                && !self.dock_lightweight_effects()
+                            {
                                 if let Some(pointer) = child.input(|i| i.pointer.hover_pos()) {
                                     controls::glass_pointer_light(
                                         painter, r, radius, vertical, pointer,
@@ -584,56 +874,25 @@ impl DockApp {
                                 }
                             }
                         }
-                        if !glass {
+                        if !studio {
                             painter.rect_stroke(
                                 r.shrink(0.5),
                                 radius,
                                 Stroke::new(1.0_f32, fg.gamma_multiply(0.2)),
                             );
                         }
-                        let slot_rect = |n: usize| {
-                            let t = 8.0 + step * (n as f32 + 0.5);
+                        let slot_rect = |n: f32, fraction: f32| {
+                            let t = 8.0 + step * (n + fraction * 0.5);
                             Rect::from_center_size(
                                 if vertical {
                                     pos2(r.center().x, r.top() + t)
                                 } else {
                                     pos2(r.left() + t, r.center().y)
                                 },
-                                Vec2::splat(icon),
+                                Vec2::splat(icon * fraction),
                             )
                         };
-                        // Every icon magnifies alike, within its slot and the bar.
-                        let hover = child
-                            .input(|i| i.pointer.hover_pos())
-                            .filter(|p| motion && r.contains(*p));
-                        let magnified = |rect: Rect, custom: Option<f32>| {
-                            let configured = custom.unwrap_or(self.settings.magnification);
-                            let zoom = match hover {
-                                Some(p) if configured > 1.0 => {
-                                    let distance = if vertical {
-                                        (p.y - rect.center().y).abs()
-                                    } else {
-                                        (p.x - rect.center().x).abs()
-                                    };
-                                    crate::dock_features::magnification_curve(
-                                        distance,
-                                        icon * self.settings.magnification_radius,
-                                        configured - 1.0,
-                                        self.settings.magnification_curve,
-                                    )
-                                    .min((step - 1.0) / icon)
-                                    .min((depth - 8.0) / icon)
-                                    .max(1.0)
-                                }
-                                _ => 1.0,
-                            };
-                            if zoom > 1.0 {
-                                Rect::from_center_size(rect.center(), rect.size() * zoom)
-                            } else {
-                                controls::snap_icon(painter, rect)
-                            }
-                        };
-                        let launch = slot_rect(0);
+                        let launch = slot_rect(0.0, 1.0);
                         let response = hit_button(
                             ui,
                             launch,
@@ -641,60 +900,54 @@ impl DockApp {
                             "Launcher",
                             fg,
                         );
-                        if let Some(logo) = &self.start_logo {
-                            painter.image(
-                                logo.id(),
-                                magnified(launch, None),
-                                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
+                        if studio {
+                            controls::studio_launcher(painter, launch, light, response.hovered());
                         } else {
-                            controls::windows_panes(
-                                painter,
-                                magnified(launch, None),
-                                Color32::from_rgb(89, 177, 249),
-                            );
+                            if let Some(logo) = &self.start_logo {
+                                painter.image(
+                                    logo.id(),
+                                    launch.shrink(icon * 0.18),
+                                    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                painter.text(
+                                    launch.center(),
+                                    Align2::CENTER_CENTER,
+                                    "⌕",
+                                    FontId::proportional(icon * 0.6),
+                                    fg,
+                                );
+                            }
                         }
                         if response.clicked() {
                             intents.push(DockIntent::Panel(Page::Launcher));
                         }
 
-                        let settings = slot_rect(1);
-                        let response = hit_button(
-                            ui,
-                            settings,
-                            Id::new(("secondary-settings", &name)),
-                            "DesktopUI Settings",
-                            fg,
-                        );
-                        controls::settings_app_icon(
-                            painter,
-                            magnified(settings, None),
-                            light,
-                            self.settings.icon_shape,
-                        );
-                        if response.clicked() {
-                            intents.push(DockIntent::Settings);
-                        }
-
                         let mut hit_items = Vec::new();
-                        for (n, (index, item)) in items
-                            .iter()
+                        let hover = child.input(|i| i.pointer.hover_pos());
+                        let mut slot_axis = 1.0_f32;
+                        let mut previous = None;
+                        for (index, item) in items
+                            .iter_mut()
                             .enumerate()
                             .skip(current_offset)
                             .take(count)
-                            .enumerate()
                         {
-                            let rect = slot_rect(2 + n);
-                            if !r.contains_rect(rect) {
+                            use crate::dock_features::approach;
+                            let different_group = previous.is_some_and(|(kind, pinned)| {
+                                kind != item.kind || pinned != item.pinned
+                            });
+                            previous = Some((item.kind, item.pinned));
+                            let presence = item.presence.v.clamp(0.0, 1.0);
+                            let rect = slot_rect(slot_axis, presence);
+                            slot_axis += presence;
+                            if rect.width() < 5.0 || !r.contains_rect(rect) {
                                 continue;
                             }
                             if self.settings.show_separators
                                 && (item.separator_before
-                                    || (n > 0
-                                        && self.settings.smart_separators
-                                        && (items[index - 1].kind != item.kind
-                                            || items[index - 1].pinned != item.pinned)))
+                                    || (self.settings.smart_separators && different_group))
                             {
                                 let c = if vertical {
                                     pos2(
@@ -717,29 +970,149 @@ impl DockApp {
                                     Stroke::new(1.0_f32, fg.gamma_multiply(0.35)),
                                 );
                             }
+                            if !item.alive {
+                                self.paint_icon(
+                                    painter,
+                                    item,
+                                    rect,
+                                    presence * (2.0 - presence),
+                                    fg,
+                                );
+                                continue;
+                            }
                             let label = if item.windows.len() > 1 {
                                 format!("{} · {} windows", item.name, item.windows.len())
                             } else {
                                 item.name.clone()
                             };
+                            let configured_zoom = item
+                                .custom_magnification
+                                .unwrap_or(self.settings.magnification);
+                            let zoom_target = if motion
+                                && configured_zoom > 1.0
+                                && hover.is_some_and(|p| r.contains(p))
+                            {
+                                let p = hover.unwrap_or(rect.center());
+                                let distance = if vertical {
+                                    (p.y - rect.center().y).abs()
+                                } else {
+                                    (p.x - rect.center().x).abs()
+                                };
+                                crate::dock_features::magnification_curve(
+                                    distance,
+                                    icon * self.settings.magnification_radius,
+                                    configured_zoom - 1.0,
+                                    self.settings.magnification_curve,
+                                )
+                                .min((step - 1.0) / icon)
+                                .min((depth - 8.0) / icon)
+                                .max(1.0)
+                            } else {
+                                1.0
+                            };
+                            let zoom_limit =
+                                ((step - 1.0) / icon).min((depth - 8.0) / icon).max(1.0);
+                            item.zoom = if motion {
+                                approach(item.zoom, zoom_target, dt, 32.0, 0.01)
+                                    .clamp(1.0, zoom_limit)
+                            } else {
+                                1.0
+                            };
+                            let art = Rect::from_center_size(
+                                rect.center(),
+                                Vec2::splat((rect.width() - 4.0).max(1.0) * item.zoom),
+                            );
+                            let (lift, pulsing) = if motion {
+                                self.bounce_target(item, icon)
+                            } else {
+                                (0.0, false)
+                            };
+                            item.lift = if motion {
+                                approach(item.lift, lift, dt, 30.0, 0.06)
+                            } else {
+                                0.0
+                            };
+                            let bounce = item.lift;
+                            let art = art.translate(match edge {
+                                DockEdge::Bottom => vec2(0.0, bounce),
+                                DockEdge::Top => vec2(0.0, -bounce),
+                                DockEdge::Left => vec2(-bounce, 0.0),
+                                DockEdge::Right => vec2(bounce, 0.0),
+                            });
+                            // The secondary native region is the bounded dock
+                            // surface. Keep the clickable art wholly inside it.
+                            let fit = |leading: f32, trailing: f32| {
+                                if leading <= trailing {
+                                    0.0_f32.clamp(leading, trailing)
+                                } else {
+                                    0.0
+                                }
+                            };
+                            let offset = vec2(
+                                fit(r.left() - art.left(), r.right() - art.right()),
+                                fit(r.top() - art.top(), r.bottom() - art.bottom()),
+                            );
+                            let art = art.translate(offset);
+                            let hit = rect.union(art).intersect(r);
                             let response = hit_button(
                                 ui,
-                                rect,
+                                hit,
                                 Id::new(("secondary-app", &name, &item.key)),
                                 &label,
                                 fg,
                             );
-                            let art = magnified(rect, item.custom_magnification);
-                            self.paint_icon(painter, item, art, 1.0, fg);
-                            let indicator_presence = controls::paced_fraction(
-                                child,
-                                Id::new(("secondary-indicator", &name, &item.key)),
-                                !item.windows.is_empty()
-                                    && self.settings.indicator_style
-                                        != crate::settings::IndicatorStyle::None,
-                                self.settings.indicator_motion && motion,
-                                self.animation_interval(),
-                            );
+                            let active = self.settings.focus_indicator
+                                && item.running
+                                && item
+                                    .windows
+                                    .iter()
+                                    .any(|w| w.hwnd == self.snapshot.foreground);
+                            let focus_target = if active { 1.0 } else { 0.0 };
+                            let hot_target = if response.hovered() && studio {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            item.focus = if motion && self.settings.smooth_app_focus {
+                                approach(item.focus, focus_target, dt, 24.0, 0.015)
+                            } else {
+                                focus_target
+                            };
+                            item.hot = if motion {
+                                approach(item.hot, hot_target, dt, 30.0, 0.015)
+                            } else {
+                                hot_target
+                            };
+                            let alpha = presence * (2.0 - presence);
+                            if studio {
+                                controls::studio_app_highlight(
+                                    painter, art, r, fg, item.hot, item.focus, alpha,
+                                );
+                            }
+                            self.paint_icon(painter, item, art, alpha, fg);
+                            let marker_target = if item.running
+                                && self.settings.indicator_style
+                                    != crate::settings::IndicatorStyle::None
+                            {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            item.run_mark = if motion && self.settings.indicator_motion {
+                                approach(item.run_mark, marker_target, dt, 28.0, 0.015)
+                            } else {
+                                marker_target
+                            };
+                            if pulsing
+                                || item.zoom != zoom_target
+                                || item.lift != lift
+                                || item.focus != focus_target
+                                || item.hot != hot_target
+                                || item.run_mark != marker_target
+                            {
+                                child.request_repaint_after(interval);
+                            }
+                            let indicator_presence = item.run_mark;
                             if indicator_presence > 0.0
                                 && self.settings.indicator_style
                                     != crate::settings::IndicatorStyle::None
@@ -750,20 +1123,27 @@ impl DockApp {
                                     DockEdge::Left => pos2(r.left() + 3.5, rect.center().y),
                                     DockEdge::Right => pos2(r.right() - 3.5, rect.center().y),
                                 };
-                                let color = self.indicator_color(Color32::from_rgb(119, 184, 255));
+                                let color = self.indicator_color(controls::dock_mark(light));
                                 let active = self.settings.focus_indicator
                                     && item
                                         .windows
                                         .iter()
                                         .any(|w| w.hwnd == self.snapshot.foreground);
                                 let indicator = color.gamma_multiply(
-                                    indicator_presence * if active { 1.0 } else { 0.65 },
+                                    alpha * indicator_presence * if active { 1.0 } else { 0.65 },
                                 );
                                 match self.settings.indicator_style {
-                                    crate::settings::IndicatorStyle::Bars
-                                    | crate::settings::IndicatorStyle::Automatic
-                                        if active || item.windows.len() > 1 =>
-                                    {
+                                    crate::settings::IndicatorStyle::Automatic if studio => {
+                                        controls::studio_running_marker(
+                                            painter,
+                                            c,
+                                            vertical,
+                                            item.focus,
+                                            self.indicator_color(fg),
+                                            indicator_presence * alpha,
+                                        );
+                                    }
+                                    crate::settings::IndicatorStyle::Bars => {
                                         painter.rect_filled(
                                             Rect::from_center_size(
                                                 c,
@@ -786,18 +1166,23 @@ impl DockApp {
                                         painter.circle_filled(c, 2.0, indicator);
                                     }
                                     _ => {
-                                        painter.circle_filled(c, 2.0, indicator);
+                                        painter.circle_filled(
+                                            c,
+                                            if active { 2.7 } else { 2.0 },
+                                            indicator,
+                                        );
                                     }
                                 }
                             }
                             if let Some(label) =
                                 crate::dock_features::window_group_label(item.windows.len())
+                                    .filter(|_| self.settings.dock_window_counts)
                             {
                                 let badge = Rect::from_min_size(
                                     rect.min,
                                     vec2(15.0 + label.len().saturating_sub(1) as f32 * 4.0, 15.0),
                                 );
-                                painter.rect_filled(badge, 7.5, Color32::from_rgb(38, 80, 138));
+                                painter.rect_filled(badge, 7.5, Color32::from_gray(72));
                                 painter.text(
                                     badge.center(),
                                     Align2::CENTER_CENTER,
@@ -868,13 +1253,43 @@ impl DockApp {
                                 // Native menu can extend beyond the compact dock viewport.
                                 intents.push(DockIntent::Context(index));
                             }
-                            hit_items.push((index, rect));
+                            hit_items.push((index, hit));
                             if !item.windows.is_empty() {
-                                targets.push((index, physical_rect(rect, place, scale)));
+                                targets.push((index, physical_rect(hit, place, scale)));
+                            }
+                        }
+                        if studio
+                            && self.settings.show_separators
+                            && app_span > 0.0
+                            && (show_settings || self.settings.dedicated_tray)
+                        {
+                            let axis = (if vertical { r.top() } else { r.left() })
+                                + 8.0
+                                + step * (1.0 + app_span);
+                            controls::studio_group_divider(painter, r, axis, vertical, fg);
+                        }
+                        if show_settings {
+                            let settings = slot_rect(1.0 + app_span, 1.0);
+                            let response = hit_button(
+                                ui,
+                                settings,
+                                Id::new(("secondary-settings", &name)),
+                                "DesktopUI Settings",
+                                fg,
+                            );
+                            controls::settings_app_icon(
+                                painter,
+                                settings.shrink(2.0),
+                                light,
+                                self.settings.icon_shape,
+                            );
+                            if response.clicked() {
+                                intents.push(DockIntent::Settings);
                             }
                         }
                         if self.settings.dedicated_tray {
-                            let rect = slot_rect(2 + count);
+                            let rect =
+                                slot_rect(1.0 + app_span + usize::from(show_settings) as f32, 1.0);
                             if hit_button(
                                 ui,
                                 rect,
@@ -971,6 +1386,17 @@ impl DockApp {
         if !visible {
             return;
         }
+        if self.window_motion_enabled() && !state.hwnd.0.is_null() {
+            for (index, rect) in &targets {
+                Self::cache_motion_anchor(
+                    &mut self.motion_anchors,
+                    &items[*index],
+                    *rect,
+                    mon.handle.0 as isize,
+                    edge,
+                );
+            }
+        }
         // eframe supplies the viewport; Win32 corrects the initial logical
         // placement in physical virtual-screen space (negative origins and DPI).
         if let Some(hwnd) = appearance::owned_viewport(&title) {
@@ -986,6 +1412,7 @@ impl DockApp {
                 state.acrylic.hide();
                 if state.hwnd != hwnd {
                     appearance::style_window(hwnd);
+                    appearance::enable_transparency(hwnd);
                     if let Some(previous) = previous_foreground {
                         appearance::restore_foreground(hwnd, previous);
                     }
@@ -1016,14 +1443,17 @@ impl DockApp {
             let was_glass = state.acrylic.active();
             if glass
                 && self.settings.dock_glass_blur
+                && !self.dock_lightweight_effects()
                 && !self.settings.low_resource_mode
                 && !self.gaming_active
                 && !local_panel
                 && state.last_rect == Some(place)
             {
+                state.acrylic.set_tint(controls::QUICK_TINT);
+                state.acrylic.set_opacity(controls::QUICK_BLUR);
                 state
                     .acrylic
-                    .set_tint(crate::dock_features::native_glass_tint(light));
+                    .set_blur_sigma(Some(controls::QUICK_BLUR_SIGMA));
                 state.acrylic.show(
                     hwnd,
                     place.left,
@@ -1095,42 +1525,42 @@ impl DockApp {
                         .app_rule(&item.path)
                         .map_or(0, |r| r.click_action);
                     if matches!(item.kind, ItemKind::App | ItemKind::Recent) && click_action == 2 {
-                        self.launch_secondary_item(item, ctx);
+                        self.queue_app_launch(&item.path, &item.args);
                         continue;
                     }
                     if click_action == 1 && !item.windows.is_empty() {
                         Self::cycle_windows(&item.windows, self.snapshot.foreground, true);
                         continue;
                     }
-                    match item.windows.as_slice() {
-                        [] => self.launch_secondary_item(item, ctx),
-                        [window]
-                            if self.snapshot.foreground == window.hwnd && !window.minimized =>
-                        {
-                            shell::minimize_window(window)
+                    if item.kind == ItemKind::Minimized {
+                        if let Some(window) = item.windows.first() {
+                            shell::activate_window(window);
                         }
-                        [window] => shell::activate_window(window),
-                        windows if self.settings.application_overview => {
-                            if self.settings.live_previews
-                                && !self.app_no_previews
-                                && !self.app_quiet
-                                && !self.activity.user_idle
-                                && !self.settings.performance_profile.constrained()
-                                && !self.settings.low_resource_mode
-                                && !self.gaming_active
-                            {
-                                state.preview.request(&item.key);
-                            } else if !state.hwnd.0.is_null() {
-                                let choices: Vec<_> = windows
-                                    .iter()
-                                    .map(|w| (w.title.clone(), w.clone()))
-                                    .collect();
-                                if let Some(window) = menu::popup(state.hwnd, &choices) {
-                                    shell::activate_window(&window);
-                                }
-                            }
+                        continue;
+                    }
+                    let windows: Vec<_> = self
+                        .snapshot
+                        .windows
+                        .iter()
+                        .filter(|w| w.matches_app(&item.path))
+                        .cloned()
+                        .collect();
+                    if windows.is_empty() {
+                        let registered = self
+                            .snapshot
+                            .background_apps
+                            .iter()
+                            .find(|app| app.matches(&item.path))
+                            .and_then(|app| app.app_id.as_deref())
+                            .filter(|id| id.contains('!'))
+                            .map(|id| PathBuf::from(format!("shell:AppsFolder\\{id}")));
+                        if let Some(target) = registered {
+                            self.queue_app_launch(&target, &item.args);
+                        } else {
+                            self.launch_secondary_item(item, ctx);
                         }
-                        windows => shell::activate_window(&windows[0]),
+                    } else {
+                        shell::activate_group(&windows, self.snapshot.foreground);
                     }
                 }
                 DockIntent::Context(index) => {
@@ -1173,12 +1603,31 @@ impl DockApp {
                         ));
                         choices.push((format!("Close {title}"), DockIntent::Close(window.hwnd)));
                     }
-                    for (label, action) in self.window_action_choices(&item.path, &item.windows) {
+                    for (label, action) in self.window_action_choices(
+                        &item.path,
+                        &item.windows,
+                        ctx.input(|i| i.modifiers.alt),
+                    ) {
                         choices.push((label.into(), DockIntent::WindowAction(index, action)));
                     }
                     if !state.hwnd.0.is_null() {
                         match menu::popup(state.hwnd, &choices) {
                             Some(DockIntent::Launch(_)) => self.launch_secondary_item(item, ctx),
+                            Some(DockIntent::WindowAction(_, WindowAction::ChooseWindow))
+                                if self.settings.live_previews
+                                    && !self.app_no_previews
+                                    && !self.app_quiet
+                                    && !self.settings.low_resource_mode
+                                    && !self.settings.performance_profile.constrained()
+                                    && !self.gaming_active
+                                    && !self.environment.remote
+                                    && !self.presentation
+                                    && !self.quick_open
+                                    && self.secondary_panel.is_none()
+                                    && !item.windows.is_empty() =>
+                            {
+                                state.preview.request(&item.key);
+                            }
                             Some(DockIntent::WindowAction(_, action)) => {
                                 self.application_window_action(action, &item.path, &item.windows)
                             }
@@ -1224,7 +1673,14 @@ impl DockApp {
                     );
                 }
                 DockIntent::ShowDesktop => self.control(Control::Shortcut(&[0x5b, 0x44]), ctx),
-                DockIntent::Launch(index) => self.launch_secondary_item(&items[index], ctx),
+                DockIntent::Launch(index) => {
+                    let item = &items[index];
+                    if matches!(item.kind, ItemKind::App | ItemKind::Recent) {
+                        self.queue_app_launch(&item.path, &item.args);
+                    } else {
+                        self.launch_secondary_item(item, ctx);
+                    }
+                }
                 DockIntent::WindowAction(index, action) => self.application_window_action(
                     action,
                     &items[index].path,
@@ -1270,6 +1726,19 @@ impl DockApp {
             && self.secondary_panel.is_none()
             && !self.quick_open
         {
+            let overview_key = state.preview.overview_key().map(str::to_owned);
+            let overview_windows: Vec<_> = overview_key
+                .as_ref()
+                .and_then(|key| items.iter().find(|item| item.alive && &item.key == key))
+                .map(|item| {
+                    self.snapshot
+                        .windows
+                        .iter()
+                        .filter(|w| w.current_desktop && w.matches_app(&item.path))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
             let native_targets: Vec<_> = targets
                 .iter()
                 .map(|(index, icon)| {
@@ -1289,12 +1758,19 @@ impl DockApp {
                     preview::Target {
                         key: &items[*index].key,
                         name: &items[*index].name,
-                        artwork: items[*index]
-                            .custom_artwork_key
-                            .as_ref()
-                            .and_then(|key| self.preview_art.get(key))
-                            .or_else(|| self.preview_art.get(&items[*index].artwork_key)),
-                        windows: &items[*index].windows,
+                        artwork: self.preview_art.get(
+                            items[*index]
+                                .custom_artwork_key
+                                .as_ref()
+                                .unwrap_or(&items[*index].artwork_key),
+                        ),
+                        windows: if overview_key.as_deref() == Some(items[*index].key.as_str())
+                            && !overview_windows.is_empty()
+                        {
+                            &overview_windows
+                        } else {
+                            &items[*index].windows
+                        },
                         icon: *icon,
                         anchor,
                         edge,
@@ -1375,6 +1851,14 @@ impl DockApp {
         self.secondary_panel = Some(SecondaryPanel {
             device,
             topbar: false,
+            hub: false,
+            closing: false,
+            reveal: HubReveal::at(0.0, Instant::now()),
+            reveal_sample: None,
+            hub_placement: None,
+            hub_glass_attempt: None,
+            hub_glass_regions: None,
+            reveal_region: None,
             acrylic: Default::default(),
             page,
             input,
@@ -1383,6 +1867,8 @@ impl DockApp {
             focus: true,
             opened: Instant::now(),
             topbar_foreground: None,
+            region: None,
+            offset: Vec2::ZERO,
         });
     }
 
@@ -1426,13 +1912,27 @@ impl DockApp {
             }
             // Re-anchor on display geometry changes (including DPI).
             let top = top_bar::bar_bounds(mon);
-            let anchor_width = (panel.anchor.right - panel.anchor.left).max(1);
-            let right = panel.anchor.right.clamp(top.left + 1, top.right);
+            let anchor_width = if panel.hub && panel.closing {
+                self.current_notch_width(ctx, mon)
+            } else {
+                (panel.anchor.right - panel.anchor.left).max(1)
+            };
+            let width = anchor_width.min((top.right - top.left).max(1));
+            let right = if panel.hub {
+                top.left + (top.right - top.left) / 2 - width / 2 + width
+            } else {
+                panel.anchor.right.clamp(top.left + 1, top.right)
+            };
             panel.anchor = RECT {
-                left: (right - anchor_width).max(top.left),
+                left: (right - width).max(top.left),
                 right,
                 top: top.top,
-                bottom: top.bottom,
+                bottom: if panel.hub {
+                    (top.top + (self.settings.notch_layout().height * scale).round() as i32)
+                        .min(mon.full.bottom)
+                } else {
+                    top.bottom
+                },
             };
         }
         let work = if panel.topbar { mon.full } else { mon.work };
@@ -1454,6 +1954,20 @@ impl DockApp {
                 .is_none_or(|main| main.identity() != panel.device);
         let (w, h) = match panel.page {
             Page::Launcher => (controls::LAUNCHER_WIDTH, controls::LAUNCHER_HEIGHT),
+            Page::Quick | Page::Wifi | Page::Bluetooth if panel.hub => {
+                let height = controls::hub_panel_height(
+                    controls::HUB_WIDTH.min((screen.width() - 16.0).max(1.0)),
+                    &self.settings,
+                );
+                (
+                    controls::HUB_WIDTH,
+                    if panel.page == Page::Quick {
+                        height
+                    } else {
+                        height.max(controls::DETAIL_HEIGHT)
+                    },
+                )
+            }
             Page::Quick => (
                 controls::QUICK_WIDTH,
                 controls::quick_panel_height(controls::QUICK_WIDTH, &self.settings, show_media),
@@ -1472,10 +1986,27 @@ impl DockApp {
             ),
             _ => (controls::WIDTH, controls::DETAIL_HEIGHT),
         };
-        let layout = if panel.edge.vertical() {
+        let docked = if panel.hub {
+            // Keep one fixed-size viewport; reveal its region from the center.
+            // Do not resize/recreate the GL surface on each spring tick.
+            let width = w.min((screen.width() - 16.0).max(1.0));
+            let x = screen.center().x - width * 0.5;
+            // The expanded surface starts at the same top edge as the notch,
+            // rather than looking like a detached popup below a status label.
+            let y = anchor.top().min(screen.bottom() - 1.0);
+            Rect::from_min_max(
+                pos2(x, y),
+                pos2(x + width, (y + h).min(screen.bottom() - 4.0).max(y + 1.0)),
+            )
+        } else if panel.edge.vertical() {
             crate::geometry::side_popup(screen, anchor, panel.edge == DockEdge::Left, w, h)
         } else {
             crate::geometry::dock_popup(screen, anchor, None, w, h)
+        };
+        let layout = if panel.hub {
+            docked
+        } else {
+            crate::geometry::moved_popup(screen, anchor, docked, panel.offset)
         };
         let place = physical_rect(layout, work, scale);
         let title = if panel.topbar {
@@ -1486,14 +2017,76 @@ impl DockApp {
         // Use native foreground information for the TopBar popup. In
         // particular, a brand new inactive viewport may report focused=false
         // even before Windows has displayed it.
-        if panel.topbar && !panel.focus && panel.opened.elapsed() > Duration::from_millis(350) {
+        if panel.topbar
+            && !panel.focus
+            && !panel.closing
+            && panel.opened.elapsed() > Duration::from_millis(350)
+        {
             let foreground = appearance::foreground_window();
             let hwnd = appearance::owned_viewport(&title);
             let own = hwnd.map(|h| h.0 as isize);
             if own.is_some() && foreground == own {
                 panel.topbar_foreground = foreground;
             } else if foreground != panel.topbar_foreground {
+                if panel.hub {
+                    panel.closing = true;
+                } else {
+                    return;
+                }
+            }
+        }
+        let mut reveal_progress = 1.0;
+        let hub_lightweight = panel.hub && self.activity_lightweight();
+        let song_swap = if panel.hub && panel.page == Page::Quick && self.settings.widget_media {
+            self.hub_song_transition(ctx, Instant::now())
+        } else {
+            None
+        };
+        if song_swap.is_some() {
+            ctx.request_repaint_after(self.activity_animation_interval(mon));
+        }
+        if panel.hub {
+            let now = Instant::now();
+            let target = if panel.closing { 0.0 } else { 1.0 };
+            let animate = self.activity_animation_enabled();
+            if !panel.focus || !animate {
+                panel.reveal.retarget(
+                    target,
+                    now,
+                    animate,
+                    self.settings.notch_motion_speed(),
+                    self.settings.notch_motion,
+                );
+            }
+            let moving = panel.reveal.moving(now);
+            let interval = self.activity_animation_interval(mon);
+            reveal_progress = panel.reveal.value(now);
+            if moving {
+                if let Some((at, previous)) = panel
+                    .reveal_sample
+                    .filter(|(at, _)| now.saturating_duration_since(*at) < interval)
+                {
+                    reveal_progress = previous;
+                    panel.reveal_sample = Some((at, previous));
+                } else {
+                    panel.reveal_sample = Some((now, reveal_progress));
+                }
+                ctx.request_repaint_after(interval);
+            } else {
+                panel.reveal_sample = Some((now, reveal_progress));
+            }
+            if panel.closing && panel.focus {
+                ctx.request_repaint();
                 return;
+            }
+            if panel.hub_handoff(now) {
+                if self.notch_surface_ready(ctx, mon) || panel.reveal.handoff_expired(now) {
+                    ctx.request_repaint();
+                    return;
+                }
+                // Keep the compact final frame rather than creating a dark
+                // gap while the idle viewport becomes visible.
+                ctx.request_repaint_after(Duration::from_millis(25));
             }
         }
         let mut close = false;
@@ -1504,131 +2097,145 @@ impl DockApp {
             panel.focus = false;
         }
         let mut builder = viewport_builder(&title, place, scale)
-            .with_transparent(!panel.topbar)
+            .with_transparent(!panel.topbar || panel.hub)
             .with_active(!panel.topbar);
         if panel.topbar {
             // Keep the viewport hidden until it has a complete, correctly
             // sized frame. Only this popup is allowed to receive focus.
-            builder = builder.with_visible(false);
+            builder =
+                builder.with_visible(panel.hub && !panel.focus && panel.reveal_region.is_some());
         }
-        ctx.show_viewport_immediate(
-            ViewportId::from_hash_of(("desktopui-secondary-panel", &panel.device, panel.topbar)),
-            builder,
-            |child, class| {
-                if class == ViewportClass::Embedded
-                    || child.input(|i| {
-                        i.viewport().close_requested()
-                            || (i.key_pressed(Key::Escape) && !panel.input.power_menu_open)
-                    })
+        let panel_viewport =
+            ViewportId::from_hash_of(("desktopui-secondary-panel", &panel.device, panel.topbar));
+        ctx.show_viewport_immediate(panel_viewport, builder, |child, class| {
+            if class == ViewportClass::Embedded || child.input(|i| i.viewport().close_requested()) {
+                close = true;
+                return;
+            }
+            if child.input(|i| i.key_pressed(Key::Escape) && !panel.input.power_menu_open) {
+                if panel.hub && matches!(panel.page, Page::Wifi | Page::Bluetooth) && !panel.closing
                 {
+                    commands.push(Control::Quick);
+                } else if panel.hub && !panel.focus {
+                    panel.closing = true;
+                    ctx.request_repaint();
+                } else {
                     close = true;
                     return;
                 }
-                if focus && !panel.topbar {
-                    child.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            if focus && !panel.topbar {
+                child.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            if !panel.topbar
+                && !focus
+                && panel.opened.elapsed() > Duration::from_millis(350)
+                && child.input(|i| i.viewport().focused == Some(false))
+            {
+                // A click on another window dismisses this transient flyout.
+                // A power popover inside it retains focus on the same viewport.
+                close = true;
+                return;
+            }
+            // If Windows has not applied the requested size yet, do not
+            // paint a shrunken popup at an intermediate screen position.
+            let size = child.screen_rect().size() * child.pixels_per_point();
+            let correct_size = (size.x - (place.right - place.left) as f32).abs() <= 3.0
+                && (size.y - (place.bottom - place.top) as f32).abs() <= 3.0;
+            if panel.topbar {
+                if panel.focus || !correct_size {
+                    if let Some(hwnd) = appearance::owned_viewport(&title) {
+                        appearance::hide_topbar_popup(hwnd);
+                    }
                 }
-                if !panel.topbar
-                    && !focus
-                    && panel.opened.elapsed() > Duration::from_millis(350)
-                    && child.input(|i| i.viewport().focused == Some(false))
-                {
-                    // A click on another window dismisses this transient flyout.
-                    // A power popover inside it retains focus on the same viewport.
-                    close = true;
+                if !correct_size {
                     return;
                 }
-                // If Windows has not applied the requested size yet, do not
-                // paint a shrunken popup at an intermediate screen position.
-                let size = child.screen_rect().size() * child.pixels_per_point();
-                let correct_size = (size.x - (place.right - place.left) as f32).abs() <= 3.0
-                    && (size.y - (place.bottom - place.top) as f32).abs() <= 3.0;
-                if panel.topbar {
-                    if panel.focus || !correct_size {
-                        if let Some(hwnd) = appearance::owned_viewport(&title) {
-                            appearance::hide_topbar_popup(hwnd);
+            }
+            CentralPanel::default()
+                .frame(Frame::none())
+                .show(child, |ui| {
+                    let rect = child.screen_rect();
+                    let state = controls::State {
+                        power: &self.power,
+                        audio: &self.audio,
+                        net: &self.net,
+                        radios: &self.radios,
+                        native_switches: self.native_switches,
+                        brightness: self.brightness,
+                        health: self.battery_health,
+                        notice: self.notice.as_ref().map(|(s, _)| s.as_str()),
+                        light: self.light,
+                    };
+                    panel.input.catalogue_revision = self.catalogue_revision;
+                    match panel.page {
+                        Page::Launcher => controls::launcher(
+                            ui,
+                            rect,
+                            self.light,
+                            &self.launcher_apps,
+                            &self.file_search,
+                            &self.recent_documents,
+                            &self.settings,
+                            &self.icons,
+                            &mut panel.input,
+                            self.launcher_loading,
+                            self.notice.as_ref().map(|(s, _)| s.as_str()),
+                            &mut commands,
+                        ),
+                        Page::Notifications => {
+                            let rows: Vec<_> = self
+                                .notification_model
+                                .iter()
+                                .filter_map(|item| {
+                                    self.frame_badges
+                                        .get(&item.key)
+                                        .map(|badge| (item.key.clone(), item.name.clone(), *badge))
+                                })
+                                .collect();
+                            controls::notification_panel(
+                                ui,
+                                rect,
+                                self.light,
+                                &rows,
+                                &self.icons,
+                                &self.badge_history,
+                                self.settings.do_not_disturb,
+                                self.animation_enabled(),
+                                (self.settings.update_notifications && !self.safe_mode)
+                                    .then_some(&self.update),
+                                &mut commands,
+                            );
                         }
-                    }
-                    if !correct_size {
-                        return;
-                    }
-                }
-                CentralPanel::default()
-                    .frame(Frame::none())
-                    .show(child, |ui| {
-                        let rect = child.screen_rect();
-                        let state = controls::State {
-                            power: &self.power,
-                            audio: &self.audio,
-                            net: &self.net,
-                            radios: &self.radios,
-                            native_switches: self.native_switches,
-                            brightness: self.brightness,
-                            health: self.battery_health,
-                            notice: self.notice.as_ref().map(|(s, _)| s.as_str()),
-                            light: self.light,
-                        };
-                        panel.input.catalogue_revision = self.catalogue_revision;
-                        match panel.page {
-                            Page::Launcher => controls::launcher(
+                        Page::Tray => controls::tray_panel(
+                            ui,
+                            rect,
+                            self.light,
+                            &self.settings,
+                            &self.icons,
+                            &state,
+                            &mut commands,
+                        ),
+                        Page::Quick if panel.hub => {
+                            let selected_display = self
+                                .monitors
+                                .get(self.settings.monitor)
+                                .is_some_and(|m| m.identity() == panel.device);
+                            if let Some(action) = controls::activity_controls(
                                 ui,
                                 rect,
-                                self.light,
-                                &self.launcher_apps,
-                                &self.file_search,
-                                &self.recent_documents,
+                                state,
                                 &self.settings,
-                                &self.icons,
-                                &mut panel.input,
-                                self.launcher_loading,
-                                self.notice.as_ref().map(|(s, _)| s.as_str()),
+                                selected_display,
+                                self.media.as_ref(),
+                                self.media_artwork.as_ref(),
+                                reveal_progress,
+                                hub_lightweight,
+                                !panel.closing && reveal_progress >= 0.96,
+                                song_swap.as_ref(),
                                 &mut commands,
-                            ),
-                            Page::Notifications => {
-                                let rows: Vec<_> = self
-                                    .notification_model
-                                    .iter()
-                                    .filter_map(|item| {
-                                        self.frame_badges.get(&item.key).map(|badge| {
-                                            (item.key.clone(), item.name.clone(), *badge)
-                                        })
-                                    })
-                                    .collect();
-                                controls::notification_panel(
-                                    ui,
-                                    rect,
-                                    self.light,
-                                    &rows,
-                                    &self.icons,
-                                    &self.badge_history,
-                                    self.settings.do_not_disturb,
-                                    false,
-                                    self.animation_enabled(),
-                                    (self.settings.update_notifications && !self.safe_mode)
-                                        .then_some(&self.update),
-                                    &mut commands,
-                                );
-                            }
-                            Page::Tray => controls::tray_panel(
-                                ui,
-                                rect,
-                                self.light,
-                                &self.settings,
-                                &self.icons,
-                                &state,
-                                &mut commands,
-                            ),
-                            Page::Quick => {
-                                if let Some(action) = controls::quick_with_preferences(
-                                    ui,
-                                    rect,
-                                    state,
-                                    &self.settings,
-                                    panel.acrylic.active(),
-                                    show_media,
-                                    self.media.as_ref(),
-                                    self.media_picture(),
-                                    &mut commands,
-                                ) {
+                            ) {
+                                if !panel.closing && reveal_progress >= 0.96 {
                                     if let Some(media) = self.media.as_ref() {
                                         let _ = self.media_tx.send(platform::media::Command {
                                             source_id: media.source_id.clone(),
@@ -1637,54 +2244,188 @@ impl DockApp {
                                     }
                                 }
                             }
-                            Page::Wifi => controls::wifi_panel(
-                                ui,
-                                rect,
-                                self.light,
-                                &self.radios,
-                                &self.wifi_list,
-                                &mut panel.input,
-                                &mut commands,
-                            ),
-                            Page::Bluetooth => controls::bluetooth_panel(
-                                ui,
-                                rect,
-                                self.light,
-                                &self.radios,
-                                &self.bluetooth_list,
-                                &mut panel.input,
-                                &mut commands,
-                            ),
-                            Page::Sound | Page::Display | Page::Accessibility => {
-                                controls::extra_panel(
-                                    ui,
-                                    rect,
-                                    self.light,
-                                    panel.page,
-                                    state,
-                                    &self.audio_outputs,
-                                    &mut commands,
-                                )
+                            let (start, span) = if hub_lightweight {
+                                (0.28, 0.29)
+                            } else {
+                                (0.20, 0.48)
+                            };
+                            let t = ((reveal_progress - start) / span).clamp(0.0, 1.0);
+                            let compact_opacity = 1.0 - t * t * (3.0 - 2.0 * t);
+                            if compact_opacity > 0.001 {
+                                let compact_width =
+                                    ((panel.anchor.right - panel.anchor.left) as f32 / scale)
+                                        .min(rect.width())
+                                        .max(1.0);
+                                let compact_height =
+                                    self.settings.notch_layout().height.min(rect.height());
+                                let compact = Rect::from_center_size(
+                                    pos2(rect.center().x, rect.top() + compact_height * 0.5),
+                                    vec2(compact_width, compact_height),
+                                );
+                                let mut overlay = ui.new_child(UiBuilder::new().max_rect(compact));
+                                overlay.set_clip_rect(ui.clip_rect().intersect(compact));
+                                self.paint_notch_contents(
+                                    &mut overlay,
+                                    compact,
+                                    Instant::now(),
+                                    compact_opacity,
+                                );
                             }
-                            _ => {}
                         }
-                        frame_ready = true;
-                    });
-            },
-        );
+                        Page::Quick => {
+                            if let Some(action) = controls::quick_with_preferences(
+                                ui,
+                                rect,
+                                state,
+                                &self.settings,
+                                panel.acrylic.active(),
+                                show_media,
+                                self.media.as_ref(),
+                                self.media_artwork.as_ref(),
+                                &mut commands,
+                            ) {
+                                if let Some(media) = self.media.as_ref() {
+                                    let _ = self.media_tx.send(platform::media::Command {
+                                        source_id: media.source_id.clone(),
+                                        action,
+                                    });
+                                }
+                            }
+                        }
+                        Page::Wifi => controls::wifi_panel(
+                            ui,
+                            rect,
+                            self.light,
+                            panel.hub.then_some(&self.settings),
+                            &self.radios,
+                            &self.wifi_list,
+                            &mut panel.input,
+                            &mut commands,
+                        ),
+                        Page::Bluetooth => controls::bluetooth_panel(
+                            ui,
+                            rect,
+                            self.light,
+                            panel.hub.then_some(&self.settings),
+                            &self.radios,
+                            &self.bluetooth_list,
+                            &mut panel.input,
+                            &mut commands,
+                        ),
+                        Page::Sound | Page::Display | Page::Accessibility => controls::extra_panel(
+                            ui,
+                            rect,
+                            self.light,
+                            panel.page,
+                            state,
+                            &self.audio_outputs,
+                            &mut commands,
+                        ),
+                        _ => {}
+                    }
+                    frame_ready = true;
+                });
+        });
         if !close {
             if let Some(hwnd) = appearance::owned_viewport(&title) {
+                let region = panel_hit_region(panel.page, place, scale);
+                if panel.region.map(|(known, _)| known) != Some(hwnd) {
+                    appearance::enable_transparency(hwnd);
+                }
+                if panel.region != Some((hwnd, region)) {
+                    if appearance::set_hit_regions(hwnd, &[region]) {
+                        panel.region = Some((hwnd, region));
+                    } else {
+                        tracing::warn!("Could not clip Control Center popup");
+                        panel.acrylic.hide();
+                        appearance::hide_topbar_popup(hwnd);
+                        close = true;
+                    }
+                }
+                frame_ready &= !close;
                 if panel.topbar {
-                    if appearance::prepare_topbar_popup(hwnd, place, frame_ready) {
+                    if frame_ready {
+                        let pw = place.right - place.left;
+                        let ph = place.bottom - place.top;
+                        let region = if panel.hub {
+                            hub_reveal_region(
+                                pw,
+                                ph,
+                                scale,
+                                panel.anchor.right - panel.anchor.left,
+                                panel.anchor.bottom - panel.anchor.top,
+                                reveal_progress,
+                            )
+                        } else {
+                            crate::geometry::HitRegion::rect((0, 0, pw, ph))
+                        };
+                        let signature = (hwnd.0 as isize, region);
+                        if panel.reveal_region != Some(signature) {
+                            let regions = if panel.hub {
+                                top_bar::notch_regions(region.bounds, scale)
+                            } else {
+                                vec![region]
+                            };
+                            let applied = if panel.hub {
+                                appearance::set_topbar_hit_regions(hwnd, &regions)
+                            } else {
+                                appearance::set_hit_regions(hwnd, &regions)
+                            };
+                            if applied {
+                                panel.reveal_region = Some(signature);
+                                if panel.hub {
+                                    appearance::refresh_topbar(hwnd);
+                                    // The root already schedules the next
+                                    // animation frame; don't force a second
+                                    // immediate viewport paint per region.
+                                    if !panel.reveal.moving(Instant::now()) {
+                                        ctx.request_repaint_of(panel_viewport);
+                                    }
+                                } else {
+                                    ctx.request_repaint();
+                                }
+                            } else {
+                                close = true;
+                                appearance::hide_topbar_popup(hwnd);
+                            }
+                        }
+                    }
+                    // The viewport has fixed dimensions during the morph.
+                    // Reuse the validated placement briefly instead of
+                    // repeating multiple native position queries each tick.
+                    let cached = panel.hub
+                        && !panel.focus
+                        && frame_ready
+                        && panel.hub_placement.is_some_and(|(h, rect, at)| {
+                            h == hwnd.0 as isize
+                                && rect == place
+                                && at.elapsed() < Duration::from_millis(200)
+                        });
+                    let placed = !close
+                        && (cached || appearance::prepare_topbar_popup(hwnd, place, frame_ready));
+                    if placed {
+                        if panel.hub && !cached {
+                            panel.hub_placement = Some((hwnd.0 as isize, place, Instant::now()));
+                        }
+                        if panel.hub {
+                            platform::clickaway::set_hub(Some(hwnd));
+                        }
                         if panel.focus {
                             // The window now exists and has its final geometry.
                             // No Focus command is sent to the main dock or native bar.
+                            if panel.hub {
+                                appearance::keep_topmost(hwnd);
+                            }
                             appearance::set_interactive(hwnd, true);
                             panel.focus = false;
                             panel.opened = Instant::now();
                             panel.topbar_foreground = appearance::foreground_window();
+                            if panel.hub {
+                                ctx.request_repaint();
+                            }
                         }
                     } else {
+                        panel.hub_placement = None;
                         // A page size change may temporarily hide the popup.
                         // Treat that transition like initial placement, not a click away.
                         if !panel.focus {
@@ -1702,26 +2443,84 @@ impl DockApp {
                 } else {
                     appearance::place_if_changed(hwnd, place);
                 }
+                panel
+                    .acrylic
+                    .set_blur_sigma(Some(controls::QUICK_BLUR_SIGMA));
                 let was_active = panel.acrylic.active();
-                if !panel.topbar
-                    && panel.page == Page::Quick
-                    && self.settings.control_center_blur
-                    && !self.settings.low_resource_mode
-                    && !self.gaming_active
-                    && !self.safe_mode
-                    && self.native_switches.pending.is_none()
-                {
-                    panel.acrylic.show(
-                        hwnd,
-                        place.left,
-                        place.top,
-                        place.right - place.left,
-                        place.bottom - place.top,
-                        (2.0 * controls::QUICK_RADIUS * scale).round() as i32,
-                        self.light,
-                    );
+                let glass_requested = !close
+                    && (panel.page == Page::Quick
+                        || (panel.hub && matches!(panel.page, Page::Wifi | Page::Bluetooth)))
+                    && !self.native_switches.pending.is_some()
+                    && if panel.hub {
+                        !panel.closing
+                            && reveal_progress >= 0.999
+                            && self.settings.hub_opacity < 100
+                            && self.activity_blur_allowed(self.settings.hub_blur)
+                    } else {
+                        !panel.topbar
+                            && self.settings.control_center_blur
+                            && !self.settings.low_resource_mode
+                            && !self.gaming_active
+                            && !self.safe_mode
+                    };
+                let glass_delay = if glass_requested && panel.hub {
+                    panel.reveal.glass_delay(Instant::now())
+                } else {
+                    Duration::ZERO
+                };
+                if !glass_delay.is_zero() {
+                    ctx.request_repaint_after(glass_delay);
+                }
+                if glass_requested && glass_delay.is_zero() {
+                    if panel.hub {
+                        // Cache the geometry, not the z-order result:
+                        // show_shaped still validates the backdrop is
+                        // directly behind our window while active.
+                        let w = place.right - place.left;
+                        let h = place.bottom - place.top;
+                        if panel
+                            .hub_glass_regions
+                            .as_ref()
+                            .is_none_or(|(rect, dpi, _)| *rect != place || *dpi != scale.to_bits())
+                        {
+                            panel.hub_glass_regions = Some((
+                                place,
+                                scale.to_bits(),
+                                top_bar::notch_regions((0, 0, w, h), scale),
+                            ));
+                            panel.hub_glass_attempt = None;
+                        }
+                        let retry = panel.hub_glass_attempt.is_none_or(|(h, rect, at)| {
+                            h != hwnd.0 as isize
+                                || rect != place
+                                || at.elapsed() >= Duration::from_secs(2)
+                        });
+                        if panel.acrylic.active() || retry {
+                            if let Some((_, _, shape)) = panel.hub_glass_regions.as_ref() {
+                                let light = crate::settings::readable_rgb(
+                                    self.settings.hub_background_rgb(),
+                                )[0] < 128;
+                                panel
+                                    .acrylic
+                                    .show_shaped(hwnd, place.left, place.top, w, h, shape, light);
+                                panel.hub_glass_attempt =
+                                    Some((hwnd.0 as isize, place, Instant::now()));
+                            }
+                        }
+                    } else {
+                        panel.acrylic.show(
+                            hwnd,
+                            place.left,
+                            place.top,
+                            place.right - place.left,
+                            place.bottom - place.top,
+                            (2.0 * controls::QUICK_RADIUS * scale).round() as i32,
+                            self.light,
+                        );
+                    }
                 } else {
                     panel.acrylic.hide();
+                    panel.hub_glass_attempt = None;
                 }
                 if was_active != panel.acrylic.active() {
                     ctx.request_repaint();
@@ -1738,8 +2537,20 @@ impl DockApp {
                     }
                 }
             }
+            if panel.hub && (panel.closing || reveal_progress < 0.96) {
+                commands.clear();
+            }
+            let panel_owner = appearance::owned_viewport(&title).unwrap_or(self.hwnd);
             for command in commands {
                 match command {
+                    Control::Quick => {
+                        // The shared detail header returns to its own Control
+                        // Center, not the main dock on a different monitor.
+                        panel.page = Page::Quick;
+                        panel.input.clear_sensitive();
+                        panel.acrylic.hide();
+                        ctx.request_repaint();
+                    }
                     Control::View(page)
                         if matches!(
                             page,
@@ -1757,6 +2568,10 @@ impl DockApp {
                         panel.page = page;
                         panel.acrylic.hide();
                         panel.input.clear_sensitive();
+                        ctx.request_repaint();
+                        if matches!(page, Page::Wifi | Page::Bluetooth) {
+                            self.detail_refresh_at = Instant::now();
+                        }
                         if page == Page::Wifi {
                             self.scan_wifi();
                         }
@@ -1781,15 +2596,15 @@ impl DockApp {
                         close = true;
                         self.open_page(page);
                     }
-                    Control::Wifi(on) if panel.topbar => {
-                        if let Some(hwnd) = appearance::owned_viewport(&title) {
-                            self.request_radio_for_window(false, on, hwnd);
-                        }
+                    Control::Wifi(on) => {
+                        self.request_radio_for_window(false, on, panel_owner);
                     }
-                    Control::Bluetooth(on) if panel.topbar => {
-                        if let Some(hwnd) = appearance::owned_viewport(&title) {
-                            self.request_radio_for_window(true, on, hwnd);
-                        }
+                    Control::Bluetooth(on) => {
+                        self.request_radio_for_window(true, on, panel_owner);
+                    }
+                    Control::DismissPanel if panel.hub => {
+                        panel.closing = true;
+                        ctx.request_repaint();
                     }
                     Control::DismissPanel => close = true,
                     Control::Settings
@@ -1799,9 +2614,15 @@ impl DockApp {
                     | Control::PowerMenu
                     | Control::Shortcut(_) => {
                         close = true;
-                        self.control(command, ctx);
+                        if panel.hub {
+                            panel.acrylic.hide();
+                            if let Some(hwnd) = appearance::owned_viewport(&title) {
+                                appearance::hide_topbar_popup(hwnd);
+                            }
+                        }
+                        self.control_for_window(command, ctx, panel_owner);
                     }
-                    cmd => self.control(cmd, ctx),
+                    cmd => self.control_for_window(cmd, ctx, panel_owner),
                 }
             }
         }
@@ -1814,6 +2635,132 @@ impl DockApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hub_animation_finishes_on_time_and_reverses_without_a_jump() {
+        let start = Instant::now();
+        let mut reveal = HubReveal::at(0.0, start);
+        reveal.retarget(
+            1.0,
+            start,
+            true,
+            1.0,
+            crate::settings::NotchMotion::Adaptive,
+        );
+        let mut last = 0.0;
+        for ms in [0, 9, 16, 41, 83, 160, 310, 320] {
+            let now = start + Duration::from_millis(ms);
+            let value = reveal.value(now);
+            assert!(value >= last && value <= 1.0);
+            reveal.retarget(1.0, now, true, 1.0, crate::settings::NotchMotion::Adaptive);
+            last = value;
+        }
+        let end = start + Duration::from_millis(320);
+        assert_eq!(reveal.value(end), 1.0);
+        assert!(!reveal.moving(end));
+        assert_eq!(reveal.glass_delay(end), Duration::from_millis(140));
+        assert!(reveal
+            .glass_delay(end + Duration::from_millis(140))
+            .is_zero());
+        reveal.retarget(0.0, end, true, 1.0, crate::settings::NotchMotion::Adaptive);
+        let midway = end + Duration::from_millis(113);
+        let value = reveal.value(midway);
+        assert!(value > 0.0 && value < 1.0);
+        reveal.retarget(
+            1.0,
+            midway,
+            true,
+            1.0,
+            crate::settings::NotchMotion::Adaptive,
+        );
+        assert_eq!(reveal.value(midway), value);
+        reveal.retarget(
+            0.0,
+            midway,
+            false,
+            1.0,
+            crate::settings::NotchMotion::Adaptive,
+        );
+        assert_eq!(reveal.value(midway), 0.0);
+        assert!(!reveal.moving(midway));
+    }
+
+    #[test]
+    fn hub_reveal_region_never_leaves_the_popup_envelope() {
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            for (w, h) in [(200, 180), (840, 1000), (1100, 600)] {
+                for v in [-0.1, 0.0, 0.25, 0.75, 1.0, 1.1] {
+                    let r = hub_reveal_region(
+                        w,
+                        h,
+                        scale,
+                        (196.0 * scale) as i32,
+                        (38.0 * scale) as i32,
+                        v,
+                    );
+                    let (l, t, right, bottom) = r.bounds;
+                    assert!(l >= 0 && t == 0 && right <= w && bottom <= h);
+                    assert!(r.is_positive() && (l + right - w).abs() <= 1);
+                    assert!(r.diameter <= right - l && r.diameter <= bottom);
+                }
+                let initial = hub_reveal_region(
+                    w,
+                    h,
+                    scale,
+                    (196.0 * scale) as i32,
+                    (38.0 * scale) as i32,
+                    0.0,
+                );
+                assert_eq!(initial.bounds.3, ((38.0 * scale).round() as i32).min(h));
+                assert_eq!(
+                    hub_reveal_region(
+                        w,
+                        h,
+                        scale,
+                        (196.0 * scale) as i32,
+                        (38.0 * scale) as i32,
+                        1.0
+                    )
+                    .bounds,
+                    (0, 0, w, h)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn customised_hub_height_and_speed_are_used_for_handoff() {
+        let start = Instant::now();
+        let mut fast = HubReveal::at(0.0, start);
+        let mut slow = fast;
+        fast.retarget(
+            1.0,
+            start,
+            true,
+            1.8,
+            crate::settings::NotchMotion::Adaptive,
+        );
+        slow.retarget(
+            1.0,
+            start,
+            true,
+            0.5,
+            crate::settings::NotchMotion::Adaptive,
+        );
+        assert!(fast.duration < slow.duration);
+        assert_eq!(fast.value(start + fast.duration), 1.0);
+        for scale in [1.0_f32, 1.5, 2.0, 3.0] {
+            for height in [30.0_f32, 38.0, 64.0] {
+                let base = (height * scale).round() as i32;
+                let initial = hub_reveal_region(448, 540, scale, 280, base, 0.0);
+                assert_eq!(initial.bounds, (84, 0, 364, base));
+                assert_eq!(
+                    hub_reveal_region(448, 540, scale, 280, base, 1.0).bounds,
+                    (0, 0, 448, 540)
+                );
+            }
+        }
+    }
+
     #[test]
     fn display_selection_is_bounded_and_excludes_main() {
         assert_eq!(
@@ -1845,3 +2792,7 @@ mod tests {
         assert_eq!(local_rect(physical, 1.5).size(), vec2(400.0, 60.0));
     }
 }
+
+#[cfg(test)]
+#[path = "control_center_glass_test.rs"]
+mod glass_test;

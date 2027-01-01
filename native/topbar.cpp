@@ -60,7 +60,7 @@ constexpr float MEDIA_COVER_SIZE = 24.f;
 constexpr float MEDIA_TEXT_INSET = 34.f;
 
 int itemSlot(int action) {
-    return action == 5 ? 0 : (action >= MEDIA_OPEN && action <= MEDIA_PAUSE ? 2 : 1);
+    return (action == 5 || action == 16) ? 0 : (action >= MEDIA_OPEN && action <= MEDIA_PAUSE ? 2 : 1);
 }
 
 namespace {
@@ -666,6 +666,14 @@ void drawIcon(Bar& b, const Item& item, ID2D1Brush* brush, float outline) {
         dot(-5,-5,1.6f);
         dot(5,5,1.6f);
         break;
+    case 17: // CalenderUI
+        box(-10,-11,10,11,3);
+        line(-9,-5,9,-5,1.3f);
+        break;
+    case 18: // Windows Widgets
+        box(-9,-8,-1,0,2); box(1,-8,9,0,2);
+        box(-9,2,-1,8,2); box(1,2,9,8,2);
+        break;
     case 2: // Search
         b.dc->DrawEllipse(D2D1::Ellipse(pt(-2,-2), 6*scale, 6*scale),
                           brush, (2.2f+outline)*scale);
@@ -872,7 +880,9 @@ bool draw(Bar& b) {
             const bool inside = (item.battery_flags & (BATTERY_INSIDE | BATTERY_ABSENT)) != 0;
             width = (inside ? 34.f : BATTERY_PERCENT_WIDTH) * scale;
             format = inside ? b.batteryFormat.Get() : b.outsideFormat.Get();
-        } else if (item.action != 0 && item.action != 5 && item.action != MEDIA_OPEN) {
+        } else if (item.action == 17) {
+            format = b.batteryFormat.Get();
+        } else if (item.action != 0 && item.action != 5 && item.action != 16 && item.action != MEDIA_OPEN) {
             continue;
         }
         CHECK_HR(b.fonts->CreateTextLayout(item.text, length, format, width,
@@ -899,7 +909,7 @@ bool draw(Bar& b) {
         }
         if (item.action == BATTERY_ACTION) {
             drawBattery(b, item);
-        } else if (item.action != 0 && item.action != 5 && item.action != MEDIA_OPEN) {
+        } else if (item.action != 0 && item.action != 5 && item.action != 16 && item.action != MEDIA_OPEN) {
             drawIcon(b, item, b.shadow.Get(), 1.8f);
             drawIcon(b, item, b.white.Get(), 0.f);
         }
@@ -911,6 +921,14 @@ bool draw(Bar& b) {
             if (inside) left = batteryIconLeft(b, item) + 3.f * static_cast<float>(b.h) / 30.f;
         }
         const float outline = static_cast<float>(b.h) / 30.f;
+        if (item.action == 17) {
+            const float y = 3.f * outline;
+            b.dc->DrawTextLayout(D2D1::Point2F(left, y + .75f * outline), layout,
+                                 b.shadow.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            b.dc->DrawTextLayout(D2D1::Point2F(left, y), layout, b.white.Get(),
+                                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            continue;
+        }
         if (item.action == MEDIA_OPEN) {
             b.dc->PushAxisAlignedClip(D2D1::RectF(static_cast<float>(item.left), 0.f,
                 static_cast<float>(item.right), static_cast<float>(b.h)), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1007,7 +1025,7 @@ extern "C" int cd_bar_update(std::intptr_t monitor, int slot, int x, int y, int 
         for (int i = 0; i < count; ++i) {
             const auto& item = items[i];
             if (item.left < 0 || item.right > w || item.left >= item.right ||
-                item.action < 0 || item.action > MEDIA_PAUSE ||
+                item.action < 0 || (item.action > MEDIA_PAUSE && item.action != 16 && item.action != 17 && item.action != 18) ||
                 item.action == BATTERY_RIGHT_CLICK || itemSlot(item.action) != slot)
                 return -1;
             for (int j = 0; j < i; ++j) {

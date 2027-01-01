@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "DesktopUI"
-version = "0.5.32"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "cc",
@@ -23,6 +23,7 @@ dependencies = [
  "tracing-subscriber",
  "windows 0.58.0",
  "windows-core 0.58.0",
+ "winit",
  "winresource",
  "zeroize",
 ]

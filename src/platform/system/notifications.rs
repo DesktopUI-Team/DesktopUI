@@ -600,10 +600,8 @@ fn toast_thread(
                         // service failure; revocation is handled separately.
                         Err(_) => {}
                     }
-                } else if previous.is_some() {
-                    if publish(&tx, &ctx, Update::Toasts(vec![])) {
-                        previous = None;
-                    }
+                } else if previous.is_some() && publish(&tx, &ctx, Update::Toasts(vec![])) {
+                    previous = None;
                 }
             }
         }
