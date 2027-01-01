@@ -6978,6 +6978,56 @@ pub(crate) fn icon_tile(
     rect.shrink(shape.artwork_inset(size))
 }
 
+pub(crate) const ICON_TEXTURE: TextureOptions = TextureOptions::LINEAR;
+
+/// Use the same bounded, premultiplied artwork path as the icon worker.
+pub(crate) fn fitted_icon(artwork: &::image::RgbaImage) -> ColorImage {
+    let edge = crate::platform::icons::texture_edge();
+    let fitted = crate::icon_art::fit(artwork, edge);
+    ColorImage::from_rgba_premultiplied([edge as usize, edge as usize], fitted.as_raw())
+}
+
+/// Frame-paced lightweight hover transition. Steady controls request no frames.
+pub(crate) fn paced_fraction(
+    ctx: &Context,
+    id: Id,
+    active: bool,
+    animate: bool,
+    interval: std::time::Duration,
+) -> f32 {
+    let target = if active { 1.0_f32 } else { 0.0_f32 };
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+    let from = ctx.data(|d| d.get_temp::<f32>(id).unwrap_or(target));
+    let mut next = if animate { from + (target - from) * (1.0 - (-dt * 25.0).exp()) } else { target };
+    if (next - target).abs() < 0.01 {
+        next = target;
+    } else {
+        ctx.request_repaint_after(interval);
+    }
+    ctx.data_mut(|d| d.insert_temp(id, next));
+    next
+}
+
+/// Draw a compact widget overview, scaled to the allotted icon rectangle.
+pub(crate) fn widgets_icon(p: &Painter, rect: Rect, color: Color32, alpha: f32) {
+    let size = rect.width().min(rect.height()).min(28.0) / 24.0;
+    let center = rect.center();
+    let stroke = Stroke::new((1.5 * size).max(0.7), color.gamma_multiply(alpha));
+    for (x, y, w, h) in [(-10.0, -9.0, 9.0, 18.0), (1.0, -9.0, 9.0, 8.0), (1.0, 1.0, 9.0, 8.0)] {
+        p.rect_stroke(Rect::from_min_size(center + vec2(x, y) * size, vec2(w, h) * size), 2.0 * size, stroke);
+    }
+}
+
+/// Small overlapping window outlines without external artwork.
+pub(crate) fn task_view_icon(p: &Painter, rect: Rect, color: Color32, alpha: f32) {
+    let size = rect.width().min(rect.height());
+    let stroke = Stroke::new((size * 0.045).max(0.7), color.gamma_multiply(alpha));
+    let back = Rect::from_center_size(rect.center() + vec2(size * 0.11, -size * 0.10), vec2(size * 0.49, size * 0.40));
+    let front = Rect::from_center_size(rect.center() + vec2(-size * 0.10, size * 0.10), vec2(size * 0.49, size * 0.40));
+    p.rect_stroke(back, size * 0.06, stroke);
+    p.rect_stroke(front, size * 0.06, stroke);
+}
+
 fn paint_embedded_icon(p: &Painter, rect: Rect, key: &str, bytes: &[u8]) -> bool {
     paint_embedded(p, rect, key, bytes, false, 1.0)
 }

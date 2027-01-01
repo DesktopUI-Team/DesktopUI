@@ -78,8 +78,6 @@ pub enum Event {
     WindowsKeyError(String),
     UpdateStatus(crate::update_state::Status),
     TaskbarConflicts(crate::platform::compatibility::Report),
-    /// Another application's window began to minimize (its native handle).
-    Minimizing(isize),
 }
 
 // ───────────────────────────── event classification ─────────────────────────────
@@ -153,7 +151,6 @@ impl EventKind {
 impl Event {
     pub fn kind(&self) -> EventKind {
         match self {
-            Event::Minimizing(_) => EventKind::Minimizing,
             Event::Windows(_) => EventKind::Windows,
             Event::WindowMotion(_) => EventKind::WindowMotion,
             Event::Power(_) => EventKind::Power,

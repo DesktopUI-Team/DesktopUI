@@ -38,6 +38,8 @@ use tokio::sync::broadcast::{self, error::TryRecvError};
 use windows::Win32::Foundation::{HWND, RECT};
 
 const PAD: f32 = 10.0;
+const START_W: f32 = 38.0;
+const WIDGET_W: f32 = 38.0;
 const START_LOGO_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/desktopui-startmenu.ico"));
 
@@ -251,7 +253,7 @@ impl DockLayout {
         // Room for antialiasing and the highlight behind an open panel's icon.
         const MARGIN: f32 = 2.0;
         let panel = self.panel.expand(1.0);
-        [self.start, self.widgets, self.settings_app]
+        [self.start, self.widgets, self.settings_app, self.calendar_app]
             .into_iter()
             .chain(self.items.iter().map(|item| item.rect))
             .filter(|rect| rect.is_positive())
@@ -885,6 +887,8 @@ impl DockApp {
             activity_foreground: 0,
             integration_pause: None,
             pin_repair_rx: None,
+            pin_import_rx: None,
+            pin_import_status: None,
             environment: initial_environment,
             environment_sampler,
             environment_sampler_ok: true,
@@ -3489,22 +3493,15 @@ impl DockApp {
         let bounds_left = start.right() + self.widgets_w() + 3.0;
         let utility_end = status.left() - 9.0;
         let slot = slot_size + self.settings.icon_spacing;
-        let fits = ((utility_end - bounds_left - if self.items.is_empty() { 0.0 } else { slot })
-            / slot)
-            .floor()
-            .clamp(0.0, 2.0) as usize;
+        let fits = ((utility_end - bounds_left - if self.items.is_empty() { 0.0 } else { slot }) / slot)
+            .floor().clamp(0.0, 2.0) as usize;
         let show_settings = self.dock_settings_visible() && fits > 0;
         let show_calendar = self.calendar_open && fits > usize::from(show_settings);
         let (utility_left, settings_app, calendar_app) = crate::geometry::dock_utilities(
-            panel,
-            utility_end,
-            base,
-            self.settings.icon_spacing,
-            show_settings,
-            show_calendar,
+            panel, utility_end, base, self.settings.icon_spacing, show_settings, show_calendar,
         );
         let range = self.visible_range();
-        let sigma = pitch * self.settings.magnification_radius;
+        let sigma = self.pitch() * self.settings.magnification_radius;
         let slot_total: f32 = range
             .clone()
             .map(|i| {
@@ -3533,14 +3530,18 @@ impl DockApp {
             };
             controls::media_slot_width(wanted.min(actual_room), text, height)
         };
+        let media = if media_width > 0.0 {
+            Rect::from_min_max(
+                pos2(media_right - media_width + 8.0, panel.top() + 6.0),
+                pos2(media_right, panel.bottom() - 6.0),
+            )
+        } else {
+            Rect::NOTHING
+        };
         let bounds_right = media_right - media_width;
         let midpoint = (bounds_left + bounds_right) / 2.0;
         let available = (bounds_right - bounds_left).max(0.0);
-        let compression = if slot_total > 0.0 {
-            (available / slot_total).min(1.0)
-        } else {
-            1.0
-        };
+        let compression = if slot_total > 0.0 { (available / slot_total).min(1.0) } else { 1.0 };
         let slot_total = slot_total * compression;
         let mut x = midpoint - slot_total / 2.0;
         let mut slots = Vec::with_capacity(range.len());
@@ -3549,14 +3550,16 @@ impl DockApp {
             let slot = (slot_size + self.settings.icon_spacing) * presence * compression;
             let center = x + slot / 2.0;
             let configured = if m > 1.0 {
-                custom.unwrap_or(self.settings.magnification)
+                self.items[i]
+                    .custom_magnification
+                    .unwrap_or(self.settings.magnification)
             } else {
                 1.0
             };
             let strength = (configured - 1.0) * hover.clamp(0.0, 1.0);
-            let scale = if strength > 0.0001 {
+            let sc = if strength > 0.0001 {
                 crate::dock_features::magnification_curve(
-                    mx - (x + slot / 2.0),
+                    mx - center,
                     sigma,
                     strength,
                     self.settings.magnification_curve,
@@ -3564,82 +3567,14 @@ impl DockApp {
             } else {
                 1.0
             };
-            slots.push((
-                i,
-                slot,
-                base * presence * compression,
-                base * (sc - 1.0) * presence * compression,
-            ));
+            slots.push((i, slot, base * presence * compression, base * (sc - 1.0) * presence * compression));
             x += slot;
         }
-        let mut x = midpoint - slot_total / 2.0;
-        for i in range.clone() {
-            x = push(
-                x,
-                self.items[i].presence.v.clamp(0.0, 1.0),
-                self.items[i].custom_magnification,
-            );
-        }
-        let axis = if vertical {
-            real_screen.y_range()
-        } else {
-            real_screen.x_range()
-        };
-        let wanted_extra: f32 = slots.iter().map(|s| s.3).sum();
-        let room = (axis.span() - 4.0 - panel.width()).max(0.0);
-        let fit = if wanted_extra > 0.0 {
-            (room / wanted_extra).min(1.0)
+        let extra: f32 = slots.iter().map(|s| s.3).sum();
+        let fit = if extra > 0.0 {
+            ((bounds_right - bounds_left - slot_total) / extra).clamp(0.0, 1.0)
         } else {
             0.0
-        };
-        let extra = wanted_extra * fit;
-        let before: f32 = slots
-            .iter()
-            .map(|(x, slot, _, added)| added * fit * ((mx - x) / slot.max(0.01)).clamp(0.0, 1.0))
-            .sum();
-        let left = (panel.left() - before)
-            .min(axis.max - 2.0 - panel.width() - extra)
-            .max(axis.min + 2.0)
-            .min(panel.left());
-        let mut shift = left - panel.left();
-        let panel = Rect::from_min_max(
-            pos2(left, panel.top()),
-            pos2(panel.right() + shift + extra, panel.bottom()),
-        );
-        let placed: Vec<(f32, f32)> = slots
-            .iter()
-            .map(|(x, slot, size, added)| {
-                let added = added * fit;
-                let center = x + shift + (slot + added) / 2.0;
-                shift += added;
-                (center, size + added)
-            })
-            .collect();
-        let icon = |(x, size): (f32, f32), bounce: f32| {
-            Rect::from_center_size(
-                pos2(x, panel.bottom() - 9.0 - size / 2.0 + bounce),
-                Vec2::splat(size),
-            )
-        };
-        let start = icon(placed[0], 0.0);
-        let widgets = if builtin_count == 3 {
-            icon(placed[1], 0.0)
-        } else {
-            Rect::NOTHING
-        };
-        let settings_app = icon(placed[builtin_count - 1], 0.0);
-        let status = Rect::from_min_max(
-            pos2(panel.right() - PAD - status_w, panel.top() + 6.0),
-            pos2(panel.right() - PAD, panel.bottom() - 6.0),
-        );
-        let media = if media_width > 0.0 {
-            let right = status.left() - 9.0;
-            Rect::from_min_max(
-                pos2(right - media_width + 8.0, panel.top() + 6.0),
-                pos2(right, panel.bottom() - 6.0),
-            )
-        } else {
-            Rect::NOTHING
         };
         let mut items: Vec<ItemLayout> = (0..self.items.len())
             .map(|_| ItemLayout {
@@ -3655,8 +3590,9 @@ impl DockApp {
                 panel.bottom() - 9.0 - size / 2.0 + self.items[i].lift,
             );
             items[i] = ItemLayout {
-                rect: icon(*slot, self.bounce_offset(&self.items[i])),
+                rect: Rect::from_center_size(c, Vec2::splat(size)),
             };
+            x += width;
         }
         let mirror = |r: Rect| {
             if matches!(edge, DockEdge::Top | DockEdge::Left) && r.is_positive() {
@@ -3684,7 +3620,7 @@ impl DockApp {
             items,
             status: real(status),
             divider_x: status.left() - 5.0,
-            start: real(mirror(start)),
+            start: real(start),
             settings_app: real(mirror(settings_app)),
             calendar_app: if calendar_app.is_positive() {
                 real(mirror(calendar_app))
@@ -3806,13 +3742,10 @@ impl DockApp {
         }
         let mut alpha = if glass {
             crate::dock_features::glass_alpha(opacity, self.settings.glass_transparency, native)
-        } else {
-            f32::from(opacity) * 2.55
-        };
-        let mut alpha = if self.settings.dock_style == DockStyle::Modern && !glass {
+        } else if self.settings.dock_style == DockStyle::Modern {
             f32::from(controls::studio_tint_alpha(opacity))
         } else {
-            f32::from(opacity) * multiplier
+            f32::from(opacity) * 2.55
         };
         if glass && self.settings.dynamic_transparency && overlap {
             alpha = (alpha + 30.0).min(255.0);
@@ -3877,7 +3810,7 @@ impl DockApp {
             };
             for i in (1..=layers).rev() {
                 let e = i as f32 * 1.3;
-                p.rect_filled(
+                p.rect_stroke(
                     lay.panel.expand(e).translate(vec2(0.0, 1.0)),
                     Rounding::same(radius + e),
                     Stroke::new(
@@ -4566,7 +4499,7 @@ impl DockApp {
             let response = ui.interact(r, Id::new("windows-widgets"), Sense::click());
             response
                 .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Windows Widgets"));
-            controls::widgets_icon(&p, place(r, "widgets"), fg, 1.0);
+            controls::widgets_icon(&p, r, fg, 1.0);
             if response.clicked() {
                 actions.push(Action::Widgets);
             }
@@ -4650,6 +4583,7 @@ impl DockApp {
         p.rect_filled(lay.status, 10.0, controls::glass_tile(light));
         let mut status = lay.status;
         let mut status_tip: Option<(Rect, String)> = None;
+        let mut status_text = String::new();
         if self.settings.dedicated_tray {
             let tray = if vertical {
                 let r = Rect::from_min_size(status.min, vec2(status.width(), 28.0));
@@ -7601,8 +7535,9 @@ impl DockApp {
                     }
                     ItemKind::Minimized => {
                         if let Some(w) = it.windows.first().cloned() {
-                            let icon = lay.items.get(i).map_or(Rect::NOTHING, |slot| slot.rect);
-                            self.activate_from(&w, icon, ctx.pixels_per_point());
+                            // The native transition observer owns both the
+                            // caption-button and dock-initiated restore effect.
+                            shell::activate_window(&w);
                         }
                         return;
                     }
@@ -7716,7 +7651,7 @@ impl DockApp {
                     self.open_page(Page::Notifications);
                 }
             }
-            Action::Start => self.toggle_launcher(),
+            Action::Start | Action::Launcher => self.toggle_launcher(),
             Action::CalendarApp => self.control(Control::OpenCalendar, ctx),
             Action::SettingsApp => {
                 self.open_panel(true);
@@ -8252,6 +8187,8 @@ impl DockApp {
             })
             .map(|(item, layout)| preview::Target {
                 key: &item.key,
+                name: &item.name,
+                artwork: self.preview_art.get(item.custom_artwork_key.as_ref().unwrap_or(&item.artwork_key)),
                 windows: if overview_key.as_deref() == Some(item.key.as_str())
                     && !overview_windows.is_empty()
                 {
@@ -8762,13 +8699,6 @@ impl eframe::App for DockApp {
             return;
         }
         let now = Instant::now();
-        if self
-            .restoring
-            .as_ref()
-            .is_some_and(|w| self.window_motion.arrived(w.hwnd))
-        {
-            self.finish_restore();
-        }
         controls::preload_launcher_wallpaper(ctx);
         if let Some((announce, result)) = self.writer.take_result() {
             match result {
@@ -9815,8 +9745,7 @@ impl eframe::App for DockApp {
                 }
             }
         }
-        let moving = self.animate_dock(ctx, screen, ptr, in_zone, dt);
-        let mut moving = moving;
+        let mut moving = self.animate_dock(ctx, screen, ptr, in_zone, dt);
 
         let axis = if self.settings.dock_edge.vertical() {
             screen.top()
@@ -9827,60 +9756,41 @@ impl eframe::App for DockApp {
         let sliding = self.settings.animate_reveal
             && self.settings.animations
             && !self.gaming_active
+            && !fullscreen
+            && !cursor_other_dock
             && !self.settings.low_resource_mode
             && !self.motion_reduced()
             && !(self.settings.battery_saver_mode && self.power.battery_saver)
             && !self.quick_open
             && self.dragging.is_none()
-            && self.dock_drag.is_none()
-        {
-            if let Some(start) = self.reveal_at {
-                let t = (start.elapsed().as_secs_f32() / 0.19).clamp(0.0, 1.0);
-                if t < 1.0 {
-                    let d = (1.0 - crate::dock_features::ease_arrival(t)) * 12.0;
-                    let offset = match self.settings.dock_edge {
-                        DockEdge::Bottom => vec2(0.0, d),
-                        DockEdge::Top => vec2(0.0, -d),
-                        DockEdge::Left => vec2(-d, 0.0),
-                        DockEdge::Right => vec2(d, 0.0),
-                    };
-                    // Keep even an animated edge within monitor bounds.
-                    let offset = vec2(
-                        offset.x.clamp(
-                            screen.left() - lay.panel.left(),
-                            screen.right() - lay.panel.right(),
-                        ),
-                        offset.y.clamp(
-                            screen.top() - lay.panel.top(),
-                            screen.bottom() - lay.panel.bottom(),
-                        ),
-                    );
-                    for rect in [
-                        &mut lay.panel,
-                        &mut lay.status,
-                        &mut lay.start,
-                        &mut lay.settings_app,
-                        &mut lay.calendar_app,
-                        &mut lay.widgets,
-                        &mut lay.media,
-                    ] {
-                        if rect.is_positive() {
-                            *rect = rect.translate(offset);
-                        }
-                    }
-                    for item in &mut lay.items {
-                        if item.rect.is_positive() {
-                            item.rect = item.rect.translate(offset);
-                        }
-                    }
-                    lay.divider_x += if self.settings.dock_edge.vertical() {
-                        offset.y
-                    } else {
-                        offset.x
-                    };
-                    moving = true;
-                } else {
-                    self.reveal_at = None;
+            && self.dock_drag.is_none();
+        let target = if self.visibility.hidden { 1.0 } else { 0.0 };
+        if sliding {
+            moving |= self.slide.step(target, dt, 420.0);
+        } else {
+            self.slide = Spring::at(target);
+        }
+        let amount = self.slide.v.clamp(0.0, 1.0);
+        if amount > 0.0 {
+            // Move the complete layout and clip it to its own monitor. Do not
+            // translate only the artwork and leave interactive hitboxes behind.
+            let offset = match self.settings.dock_edge {
+                DockEdge::Bottom => vec2(0.0, (screen.bottom() - lay.panel.top() + self.head()) * amount),
+                DockEdge::Top => vec2(0.0, -(lay.panel.bottom() - screen.top() + self.head()) * amount),
+                DockEdge::Left => vec2(-(lay.panel.right() - screen.left() + self.head()) * amount, 0.0),
+                DockEdge::Right => vec2((screen.right() - lay.panel.left() + self.head()) * amount, 0.0),
+            };
+            for rect in [
+                &mut lay.panel, &mut lay.status, &mut lay.start,
+                &mut lay.settings_app, &mut lay.calendar_app, &mut lay.widgets, &mut lay.media,
+            ] {
+                if rect.is_positive() {
+                    *rect = rect.translate(offset);
+                }
+            }
+            for item in &mut lay.items {
+                if item.rect.is_positive() {
+                    item.rect = item.rect.translate(offset);
                 }
             }
         }
@@ -10019,7 +9929,6 @@ impl eframe::App for DockApp {
                     self.draw(ui, &lay, &mut actions);
                 }
             });
-        self.follow_minimized(&lay, ctx.pixels_per_point());
         for a in actions {
             self.handle(a, ctx, &lay);
         }
@@ -10082,7 +9991,7 @@ impl eframe::App for DockApp {
         if let Some(at) = self.save_at {
             ctx.request_repaint_after(Duration::from_millis(401).saturating_sub(at.elapsed()));
         }
-        if !self.concealed()
+        if (!self.concealed() || !self.native_hidden)
             && (moving
                 || (!self.settings.adaptive_rendering
                     && !self.settings.low_resource_mode
@@ -10183,6 +10092,7 @@ mod dock_layout_tests {
             divider_x: 0.0,
             start: icon(10.0, 48.0),
             settings_app: icon(160.0, 48.0),
+            calendar_app: Rect::NOTHING,
             widgets: Rect::NOTHING,
             media: Rect::NOTHING,
         };
@@ -10191,9 +10101,10 @@ mod dock_layout_tests {
         lay.start = icon(10.0, 65.0);
         lay.widgets = icon(80.0, 65.0);
         lay.settings_app = icon(160.0, 65.0);
+        lay.calendar_app = icon(320.0, 65.0);
         lay.items[0].rect = icon(240.0, 65.0);
         let shown: Vec<Rect> = lay.icon_overhangs().collect();
-        for rect in [lay.start, lay.widgets, lay.settings_app, lay.items[0].rect] {
+        for rect in [lay.start, lay.widgets, lay.settings_app, lay.calendar_app, lay.items[0].rect] {
             assert!(shown.iter().any(|r| r.contains_rect(rect)), "{rect:?}");
         }
     }

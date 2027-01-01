@@ -1757,6 +1757,10 @@ impl DockApp {
                     };
                     preview::Target {
                         key: &items[*index].key,
+                        name: &items[*index].name,
+                        artwork: self.preview_art.get(
+                            items[*index].custom_artwork_key.as_ref().unwrap_or(&items[*index].artwork_key),
+                        ),
                         windows: if overview_key.as_deref() == Some(items[*index].key.as_str())
                             && !overview_windows.is_empty()
                         {

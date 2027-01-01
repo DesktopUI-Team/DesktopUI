@@ -864,8 +864,11 @@ pub struct AcrylicBackdrop {
     hwnd: Option<HWND>,
     active: bool,
     unsupported: bool,
-    last: Option<(i32, i32, i32, i32, i32, bool)>,
-    configured_light: Option<bool>,
+    last: Option<(Bounds, Bounds, i32, bool)>,
+    tint: Option<u8>,
+    opacity: Option<f32>,
+    configured_light: Option<(bool, u8)>,
+    configured_opacity: Option<u32>,
     configured_region: Option<Vec<HitRegion>>,
     retry_after: Option<std::time::Instant>,
 }
@@ -1044,7 +1047,14 @@ impl AcrylicBackdrop {
             bounds: (0, 0, w, h),
             diameter: diameter.clamp(0, w.min(h).max(0)),
         };
-        self.show_region(dock, x, y, w, h, diameter, &[region], light)
+        self.show_region(
+            dock,
+            (x, y, w, h),
+            (x, y, w, h),
+            region.diameter,
+            &[region],
+            light,
+        )
     }
 
     /// Match the Activity Hub's cutout exactly. Only used after the reveal
@@ -1059,22 +1069,45 @@ impl AcrylicBackdrop {
         regions: &[HitRegion],
         light: bool,
     ) -> bool {
-        self.show_region(dock, x, y, w, h, 0, regions, light)
+        self.show_region(dock, (x, y, w, h), (x, y, w, h), 0, regions, light)
+    }
+
+    /// Show only the visible part of a larger rounded rectangle. The
+    /// composition clip retains the original corners when the dock slides.
+    pub fn show_clipped(
+        &mut self,
+        dock: HWND,
+        visible: Bounds,
+        full: Bounds,
+        diameter: i32,
+        light: bool,
+    ) -> bool {
+        if visible.2 <= 0 || visible.3 <= 0 || full.2 <= 0 || full.3 <= 0 {
+            self.hide();
+            return false;
+        }
+        let x = full.0 - visible.0;
+        let y = full.1 - visible.1;
+        let region = HitRegion {
+            bounds: (x, y, x + full.2, y + full.3),
+            diameter: diameter.clamp(0, full.2.min(full.3)),
+        };
+        self.show_region(dock, visible, full, region.diameter, &[region], light)
     }
 
     fn show_region(
         &mut self,
         dock: HWND,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
+        visible: Bounds,
+        full: Bounds,
         diameter: i32,
         regions: &[HitRegion],
         light: bool,
     ) -> bool {
         use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-        if self.unsupported || w < 1 || h < 1 || regions.is_empty() {
+        let (x, y, w, h) = visible;
+        let opacity = self.opacity.unwrap_or(1.0);
+        if self.unsupported || w < 1 || h < 1 || regions.is_empty() || opacity <= 0.001 {
             self.hide();
             return false;
         }
@@ -1112,30 +1145,22 @@ impl AcrylicBackdrop {
         let Some(backdrop) = self.hwnd else {
             return false;
         };
-        let signature = (x, y, w, h, diameter, light);
-        // Never compete for z-order with another window. If the small surface
-        // is not immediately behind our renderer, fall back to tint.
+        let signature = (visible, full, diameter, light);
+        let tint = self.tint.unwrap_or(PANEL_TINT);
+        let opacity_bits = opacity.to_bits();
+        // Keep a stable surface when geometry, region, material and z-order
+        // are unchanged. A changing opacity deliberately bypasses this cache.
         if self.active
             && self.last == Some(signature)
             && self.configured_region.as_deref() == Some(regions)
-        {
-            if unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() == Some(backdrop) {
-                return true;
-            }
-        }
-        let signature = (visible, full, diameter, light);
-        // Opening a preview or menu can put another window between the renderer
-        // and its glass. Place the glass again below without hiding it first,
-        // which made the blur drop out; only a failed attempt falls back to tint.
-        if self.active
-            && self.last == Some(signature)
+            && self.configured_light == Some((light, tint))
+            && self.configured_opacity == Some(opacity_bits)
             && unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() == Some(backdrop)
         {
             return true;
         }
         // Move a visible backdrop in place. Hiding it for every step made the
         // glass flicker while the dock was magnifying or sliding.
-        let tint = self.tint.unwrap_or(PANEL_TINT);
         if self.configured_light != Some((light, tint)) {
             let dark = BOOL::from(!light);
             let accepted = unsafe {
@@ -1157,10 +1182,25 @@ impl AcrylicBackdrop {
                 self.configured_light = None;
             }
         }
+        let shape_ready = self.glass.as_ref().is_none_or(|glass| {
+            self.last == Some(signature)
+                || glass
+                    .set_shape(w, h, (full.0 - x, full.1 - y, full.2, full.3), diameter)
+                    .is_ok()
+        });
+        if self.configured_opacity != Some(opacity_bits) {
+            let ready = self
+                .glass
+                .as_ref()
+                .is_none_or(|glass| glass.set_opacity(opacity).is_ok());
+            self.configured_opacity = ready.then_some(opacity_bits);
+        }
         if self.configured_region.as_deref() != Some(regions) {
             self.configured_region = set_hit_regions(backdrop, regions).then(|| regions.to_vec());
         }
-        if self.configured_light != Some(light)
+        if !shape_ready
+            || self.configured_opacity != Some(opacity_bits)
+            || self.configured_light != Some((light, tint))
             || self.configured_region.as_deref() != Some(regions)
             || unsafe { SetWindowPos(backdrop, dock, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) }
                 .is_err()
