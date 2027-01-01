@@ -49,6 +49,7 @@ use windows::{
 // ============================================================
 
 static WAKE: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+static MINIMIZING: OnceLock<Sender<Event>> = OnceLock::new();
 static RESET_DESKTOPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // A separate bounded lane prevents an ordinary title/foreground wake from
 // swallowing the native caption button edge. It uses the existing watcher.

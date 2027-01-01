@@ -3179,7 +3179,7 @@ impl DockApp {
                                         p,
                                         r,
                                         item,
-                                        self.media_artwork.as_ref(),
+                                        self.media_picture(),
                                         fg,
                                         shadow,
                                     );

@@ -48,8 +48,8 @@ use update_settings::updates_ui;
 
 pub const WIDTH: f32 = 418.0;
 pub const QUICK_WIDTH: f32 = 366.0;
-pub const QUICK_HEIGHT: f32 = 298.0;
-pub const QUICK_MEDIA_HEIGHT: f32 = 78.0;
+pub const QUICK_HEIGHT: f32 = 443.0;
+pub const QUICK_MEDIA_HEIGHT: f32 = 91.0;
 pub const SETTINGS_HEIGHT: f32 = 484.0;
 pub const DETAIL_HEIGHT: f32 = 484.0;
 pub const LAUNCHER_HEIGHT: f32 = 640.0;
@@ -238,6 +238,7 @@ pub enum Command {
     ClearLocalActivity,
     ToggleIntegrationPause,
     RepairPinnedShortcuts,
+    ImportTaskbarPins,
     ClearIconCache,
     ImportProfile,
     OpenStack(PathBuf),
@@ -355,6 +356,31 @@ impl Palette {
         }
     }
 
+    /// The Control Center's colours when glass is behind this viewport.
+    fn on_glass(self, ctx: &Context, light: bool) -> Self {
+        let Some(fill) = surface_glass(ctx) else {
+            return self;
+        };
+        let mut p = quick_palette(light);
+        p.panel = fill;
+        p
+    }
+
+    fn is_glass(self) -> bool {
+        self.panel.a() < 250
+    }
+
+    /// Menus and tooltips cover other content, so they stay solid.
+    fn popup(self) -> Color32 {
+        if !self.is_glass() {
+            self.panel
+        } else if quick_light(self) {
+            Color32::from_gray(246)
+        } else {
+            Color32::from_gray(44)
+        }
+    }
+
     /// Apply this palette to every widget drawn through `ui`.
     fn apply(self, ui: &mut Ui) {
         self.apply_visuals(ui.visuals_mut());
@@ -402,7 +428,12 @@ impl Palette {
             state.rounding = Rounding::same(9.0);
         }
         v.widgets.active.fg_stroke.color = self.on_accent;
-        v.window_fill = self.panel;
+        if self.is_glass() {
+            // egui fades everything that is turned off halfway to this colour.
+            v.widgets.noninteractive.weak_bg_fill =
+                veil(if quick_light(self) { 40.0 } else { 90.0 });
+        }
+        v.window_fill = self.popup();
         v.extreme_bg_color = self.tile;
     }
 
@@ -422,19 +453,26 @@ impl Palette {
             Visuals::dark()
         };
         self.apply_visuals(&mut v);
-        let track = if light {
+        let glass = self.is_glass();
+        let track = if glass {
+            quick_icon_background(self)
+        } else if light {
             Color32::from_rgb(190, 194, 201)
         } else {
             Color32::from_rgb(74, 79, 88)
         };
-        let hover = if light {
+        let hover = if glass {
+            quick_active(self)
+        } else if light {
             Color32::from_rgb(232, 235, 240)
         } else {
             Color32::from_rgb(43, 47, 55)
         };
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text);
         v.widgets.noninteractive.bg_fill = track;
-        v.widgets.noninteractive.weak_bg_fill = track;
+        if !glass {
+            v.widgets.noninteractive.weak_bg_fill = track;
+        }
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text);
         v.widgets.inactive.bg_fill = track;
@@ -481,7 +519,11 @@ impl Palette {
                 PANEL_RADIUS - 1.0,
                 Stroke::new(
                     0.6_f32,
-                    Color32::from_white_alpha(if quick_light(self) { 130 } else { 15 }),
+                    if quick_light(self) {
+                        Color32::from_white_alpha(130)
+                    } else {
+                        veil(18.0)
+                    },
                 ),
             );
         }
@@ -793,89 +835,64 @@ pub(crate) fn glass_surface(
     if !rect.is_positive() {
         return;
     }
-    let strength = f32::from(highlights.min(100)) / 100.0;
     let volume = f32::from(depth.min(100)) / 100.0;
     let r = rect.shrink(1.0);
     if !r.is_positive() {
         return;
     }
     let round = (radius - 1.0).max(0.0).min(r.width().min(r.height()) * 0.5);
-    // A single convex mesh blends a bright edge into a darker lower edge.
-    // Four short arcs keep the gradient entirely inside the rounded surface.
-    let tint = |pt: Pos2| {
-        let t = if vertical {
-            (pt.x - r.left()) / r.width()
-        } else {
-            (pt.y - r.top()) / r.height()
+    if volume > 0.0 {
+        // A single convex mesh blends a bright edge into a darker lower edge.
+        // Four short arcs keep the gradient entirely inside the rounded surface.
+        let tint = |pt: Pos2| {
+            let t = if vertical {
+                (pt.x - r.left()) / r.width()
+            } else {
+                (pt.y - r.top()) / r.height()
+            };
+            let a = (1.0 - t.clamp(0.0, 1.0)).powi(2) * (if light { 60.0 } else { 48.0 }) * volume;
+            if t < 0.62 {
+                veil(a)
+            } else {
+                Color32::from_black_alpha(((t - 0.62) * 60.0 * volume) as u8)
+            }
         };
-        let a =
-            ((1.0 - t.clamp(0.0, 1.0)).powi(2) * (if light { 80.0 } else { 78.0 }) * volume) as u8;
-        if t < 0.62 {
-            Color32::from_white_alpha(a)
-        } else {
-            Color32::from_black_alpha(((t - 0.62) * 90.0 * volume) as u8)
+        let mut mesh = eframe::egui::epaint::Mesh::default();
+        mesh.colored_vertex(r.center(), tint(r.center()));
+        let corners = [
+            (
+                pos2(r.right() - round, r.top() + round),
+                -std::f32::consts::FRAC_PI_2,
+            ),
+            (pos2(r.right() - round, r.bottom() - round), 0.0),
+            (
+                pos2(r.left() + round, r.bottom() - round),
+                std::f32::consts::FRAC_PI_2,
+            ),
+            (
+                pos2(r.left() + round, r.top() + round),
+                std::f32::consts::PI,
+            ),
+        ];
+        for (center, start) in corners {
+            for step in 0..=6 {
+                let angle = start + std::f32::consts::FRAC_PI_2 * step as f32 / 6.0;
+                let pt = center + vec2(angle.cos(), angle.sin()) * round;
+                mesh.colored_vertex(pt, tint(pt));
+            }
         }
-    };
-    let mut mesh = eframe::egui::epaint::Mesh::default();
-    mesh.colored_vertex(r.center(), tint(r.center()));
-    let corners = [
-        (
-            pos2(r.right() - round, r.top() + round),
-            -std::f32::consts::FRAC_PI_2,
-        ),
-        (pos2(r.right() - round, r.bottom() - round), 0.0),
-        (
-            pos2(r.left() + round, r.bottom() - round),
-            std::f32::consts::FRAC_PI_2,
-        ),
-        (
-            pos2(r.left() + round, r.top() + round),
-            std::f32::consts::PI,
-        ),
-    ];
-    for (center, start) in corners {
-        for step in 0..=6 {
-            let angle = start + std::f32::consts::FRAC_PI_2 * step as f32 / 6.0;
-            let pt = center + vec2(angle.cos(), angle.sin()) * round;
-            mesh.colored_vertex(pt, tint(pt));
+        let count = mesh.vertices.len() as u32;
+        for i in 1..count {
+            mesh.add_triangle(0, i, if i + 1 == count { 1 } else { i + 1 });
         }
+        p.add(Shape::mesh(mesh));
     }
-    let count = mesh.vertices.len() as u32;
-    for i in 1..count {
-        mesh.add_triangle(0, i, if i + 1 == count { 1 } else { i + 1 });
-    }
-    p.add(Shape::mesh(mesh));
-    // Separate fine rim and internal reflection. Avoid thick opaque borders.
-    for (inset, alpha, width) in [
-        (0.7_f32, 195.0_f32, 0.9_f32),
-        (2.2, 95.0, 1.1),
-        (3.8, 32.0, 1.4),
-    ] {
-        let inner = rect.shrink(inset);
-        if inner.is_positive() {
-            p.rect_stroke(
-                inner,
-                (radius - inset).max(0.0),
-                Stroke::new(width, Color32::from_white_alpha((alpha * strength) as u8)),
-            );
-        }
-    }
-    let start = if vertical {
-        pos2(r.left() + 2.5, r.top() + round * 0.75)
-    } else {
-        pos2(r.left() + round * 0.75, r.top() + 2.5)
-    };
-    let end = if vertical {
-        pos2(start.x, r.bottom() - round * 0.75)
-    } else {
-        pos2(r.right() - round * 0.75, start.y)
-    };
-    if (end - start).length() > 1.0 {
-        p.line_segment(
-            [start, end],
-            Stroke::new(1.4_f32, Color32::from_white_alpha((215.0 * strength) as u8)),
-        );
-    }
+    // One light hairline, the Control Center's 25% white at the default strength.
+    p.rect_stroke(
+        rect.shrink(0.5),
+        (radius - 0.5).max(0.0),
+        Stroke::new(1.0_f32, veil(f32::from(highlights.min(100)) * 0.85)),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1241,8 +1258,12 @@ struct Tile<'a> {
 }
 
 const TILE_DETAIL_W: f32 = 29.0;
-pub(crate) const QUICK_RADIUS: f32 = 16.0;
-const MODULE_RADIUS: f32 = 12.0;
+/// Distance from the top of a tile to the middle of its icon and labels.
+const TILE_LINE: f32 = 25.5;
+pub(crate) const QUICK_RADIUS: f32 = 20.0;
+const MODULE_RADIUS: f32 = 12.5;
+/// Size of every label in the Control Center except its heading.
+const QUICK_TEXT: f32 = 12.5;
 
 fn quick_light(p: Palette) -> bool {
     p.text.r() < 128
@@ -1252,7 +1273,7 @@ fn quick_hover(p: Palette) -> Color32 {
     if quick_light(p) {
         Color32::from_black_alpha(11)
     } else {
-        Color32::from_white_alpha(12)
+        veil(16.0)
     }
 }
 
@@ -1260,12 +1281,21 @@ fn quick_icon_background(p: Palette) -> Color32 {
     if quick_light(p) {
         Color32::from_black_alpha(17)
     } else {
-        Color32::from_white_alpha(25)
+        veil(34.0)
     }
 }
 
 fn quick_module(painter: &Painter, rect: Rect, p: Palette) {
     painter.rect_filled(rect, MODULE_RADIUS, p.tile);
+}
+
+/// Card colour of a switch that is on.
+fn quick_active(p: Palette) -> Color32 {
+    if quick_light(p) {
+        Color32::from_rgb(80, 80, 80).gamma_multiply(0.24)
+    } else {
+        Color32::from_rgb(217, 217, 217).gamma_multiply(0.24)
+    }
 }
 
 fn tile(ui: &mut Ui, rect: Rect, p: Palette, t: Tile<'_>, out: &mut Vec<Command>) {
@@ -1297,26 +1327,21 @@ fn tile(ui: &mut Ui, rect: Rect, p: Palette, t: Tile<'_>, out: &mut Vec<Command>
         WidgetInfo::labeled(WidgetType::Button, enabled, format!("{name}, {subtitle}"))
     });
     let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        MODULE_RADIUS,
+        if active { quick_active(p) } else { p.tile },
+    );
     if enabled && response.hovered() {
-        painter.rect_filled(main_rect.shrink(3.), 9., quick_hover(p));
+        painter.rect_filled(rect, MODULE_RADIUS, quick_hover(p));
     }
     if response.has_focus() && enabled {
-        focus_ring(painter, main_rect.shrink(2.), 9., p);
+        focus_ring(painter, rect.shrink(1.), MODULE_RADIUS - 1., p);
     }
-    let c = pos2(rect.left() + 22., rect.center().y);
-    let accent = match icon {
-        Icon::Airplane | Icon::Moon => Color32::from_rgb(190, 99, 27),
-        _ => p.accent,
-    };
-    let fill = if active {
-        accent
-    } else {
-        quick_icon_background(p)
-    };
-    painter.circle_filled(c, 15.5, fill);
+    let color = if enabled { p.text } else { p.muted };
     glyph(
         painter,
-        c,
+        pos2(rect.left() + 19., rect.top() + TILE_LINE),
         icon,
         if active {
             if matches!(icon, Icon::Airplane | Icon::Moon) {
@@ -1329,12 +1354,11 @@ fn tile(ui: &mut Ui, rect: Rect, p: Palette, t: Tile<'_>, out: &mut Vec<Command>
         },
     );
     let labels = Rect::from_min_max(
-        pos2(rect.left() + 43., rect.top()),
-        pos2(main_rect.right() - 7., rect.bottom()),
+        pos2(rect.left() + 36., rect.top()),
+        pos2(main_rect.right() - 1., rect.top() + 2. * TILE_LINE),
     );
-    let title_size = if rect.width() < 155. { 12.0 } else { 13.0 };
-    fitted(painter, line_rect(labels, -7.), name, title_size, p.text);
-    fitted(painter, line_rect(labels, 8.), subtitle, 10.5, p.muted);
+    fitted(painter, line_rect(labels, -7.5), name, QUICK_TEXT, color);
+    fitted(painter, line_rect(labels, 7.5), subtitle, QUICK_TEXT, color);
     if enabled && response.clicked() {
         out.push(main);
     }
@@ -1356,7 +1380,8 @@ fn tile(ui: &mut Ui, rect: Rect, p: Palette, t: Tile<'_>, out: &mut Vec<Command>
         let response = ui.interact(hit, Id::new(("control-detail", id)), Sense::click());
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, detail_label.clone()));
-        let button = Rect::from_center_size(hit.center(), vec2(23., 27.));
+        let button =
+            Rect::from_center_size(pos2(hit.center().x, rect.top() + TILE_LINE), vec2(23., 27.));
         if response.hovered() {
             ui.painter().rect_filled(button, 7., quick_hover(p));
         }
@@ -1537,14 +1562,41 @@ struct MediaLayout {
 }
 impl MediaLayout {
     fn new(rect: Rect) -> Option<Self> {
-        Self::with_artwork(rect, 36.)
+        let mut layout = Self::with_artwork(rect, 0.0)?;
+        layout.artwork = None;
+        layout.title = layout.title.map(|mut r| {
+            r.min.x = rect.left() + 12.0;
+            r
+        });
+        layout.artist = layout.artist.map(|mut r| {
+            r.min.x = rect.left() + 12.0;
+            r
+        });
+        Some(layout)
     }
-    fn open_area(&self) -> Option<Rect> {
-        let mut area = self.artwork?;
-        for details in [self.title, self.artist].into_iter().flatten() {
-            area = area.union(details);
+    fn reserve_pip(&mut self, rect: Rect) -> Option<Rect> {
+        let title = self.title.filter(|r| r.width() >= 40.0)?;
+        let area =
+            Rect::from_center_size(pos2(title.left() + 10.0, rect.center().y), vec2(20.0, 20.0));
+        self.title.as_mut().unwrap().min.x += 26.0;
+        if let Some(artist) = self.artist.as_mut() {
+            artist.min.x += 26.0;
         }
         Some(area)
+    }
+    fn open_area(&self) -> Option<Rect> {
+        self.details_area().map_or(self.artwork, |details| {
+            Some(
+                self.artwork
+                    .map_or(details, |artwork| artwork.union(details)),
+            )
+        })
+    }
+    fn details_area(&self) -> Option<Rect> {
+        [self.title, self.artist]
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| a.union(b))
     }
     fn with_artwork(rect: Rect, artwork_limit: f32) -> Option<Self> {
         if rect.width() < 42.0 || rect.height() < 26.0 {
@@ -1718,6 +1770,7 @@ pub(crate) fn media_strip_has_cover(rect: Rect) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaStripAction {
     OpenSource,
+    PictureInPicture,
     Transport(crate::platform::media::Action),
 }
 
@@ -1773,21 +1826,8 @@ fn paint_media_strip(
     if popup {
         quick_module(painter, rect, palette);
     } else {
-        let radius = (rect.height() * 0.45).min(20.0);
-        painter.rect_filled(
-            rect,
-            radius,
-            if light {
-                Color32::from_rgb(242, 242, 247)
-            } else {
-                Color32::from_rgb(44, 44, 48)
-            },
-        );
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(0.7_f32, palette.border.gamma_multiply(0.65)),
-        );
+        let radius = (rect.height() * 0.5).min(10.0);
+        painter.rect_filled(rect, radius, glass_tile(light));
     }
 
     let title = media
@@ -1936,8 +1976,35 @@ fn paint_media_strip(
     // area inside the player's child UI, excluding all playback controls.
     // The popup keeps its previous behavior; the dock's right-click is
     // handled by DockApp and must never activate the media application.
+    // For a video the picture has its own action, so only the text opens the app.
+    let picture_in_picture = pip_area.is_some_and(|area| {
+        painter.rect_stroke(area.shrink(3.0), 2.0, Stroke::new(1.0, palette.text));
+        painter.rect_filled(
+            Rect::from_min_size(area.center(), vec2(5.0, 4.0)),
+            1.0,
+            palette.text,
+        );
+        let response = child.interact(area, Id::new("dock-media-pip"), Sense::click());
+        response
+            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Picture-in-picture"));
+        if response.hovered() {
+            child.painter().rect_stroke(
+                area.expand(1.0),
+                7.0,
+                Stroke::new(1.5, palette.text.gamma_multiply(0.55)),
+            );
+        }
+        let clicked = response.clicked();
+        response.on_hover_cursor(CursorIcon::PointingHand);
+        clicked
+    });
+    let open_area = if pip_area.is_some() {
+        layout.details_area()
+    } else {
+        layout.open_area()
+    };
     let open_source = !popup
-        && layout.open_area().is_some_and(|area| {
+        && open_area.is_some_and(|area| {
             let enabled = !media.source_id.is_empty();
             let response = child.interact(
                 area,
@@ -1999,7 +2066,9 @@ fn paint_media_strip(
             "Next track",
         )
     });
-    if open_source {
+    if picture_in_picture {
+        Some(MediaStripAction::PictureInPicture)
+    } else if open_source {
         Some(MediaStripAction::OpenSource)
     } else if previous {
         Some(MediaStripAction::Transport(Action::Previous))
@@ -2025,8 +2094,16 @@ struct QuickLayout {
     sound: bool,
 }
 impl QuickLayout {
-    const PAD: f32 = 12.;
-    const GAP: f32 = 8.;
+    // The design is 590 units wide; these are its distances at QUICK_WIDTH.
+    const LEFT: f32 = 28.;
+    const RIGHT: f32 = 23.;
+    const TOP: f32 = 76.;
+    const BOTTOM: f32 = 41.;
+    const CARD: f32 = 65.;
+    const COLUMN_GAP: f32 = 12.;
+    const ROW_GAP: f32 = 16.;
+    const SECTION_GAP: f32 = 29.;
+    const SLIDER_GAP: f32 = 21.;
     #[cfg(test)]
     fn height_for_width(width: f32) -> f32 {
         Self::with_settings(
@@ -2041,8 +2118,8 @@ impl QuickLayout {
     }
     fn with_settings(rect: Rect, settings: &Settings) -> Self {
         Self {
-            x: rect.left() + Self::PAD,
-            w: (rect.width() - 2. * Self::PAD).max(1.),
+            x: rect.left() + Self::LEFT,
+            w: (rect.width() - Self::LEFT - Self::RIGHT).max(1.),
             y: rect.top(),
             stacked: rect.width() < 330.,
             airplane: settings.cc_airplane,
@@ -2054,103 +2131,153 @@ impl QuickLayout {
     fn quick_actions(&self) -> usize {
         self.airplane as usize + self.night as usize
     }
-    fn slider_top(&self) -> f32 {
-        154. + if self.stacked {
-            self.quick_actions() as f32 * 56.
+    fn tiles_bottom(&self) -> f32 {
+        let rows = 2 + if self.stacked {
+            self.quick_actions()
         } else {
-            0.
+            0
+        };
+        Self::TOP + rows as f32 * (Self::CARD + Self::ROW_GAP) - Self::ROW_GAP
+    }
+    fn slider_top(&self) -> f32 {
+        self.tiles_bottom() + Self::SECTION_GAP
+    }
+    fn cards_bottom(&self) -> f32 {
+        match self.display as usize + self.sound as usize {
+            0 => self.tiles_bottom(),
+            n => self.slider_top() + n as f32 * (Self::CARD + Self::SLIDER_GAP) - Self::SLIDER_GAP,
         }
     }
     fn height(&self) -> f32 {
-        self.slider_top() + 70. * (self.display as usize + self.sound as usize) as f32 + 4.
+        self.cards_bottom() + Self::BOTTOM
     }
     fn header(&self) -> Rect {
-        Rect::from_min_size(pos2(self.x, self.y + 10.), vec2(self.w, 24.))
+        Rect::from_min_size(pos2(self.x, self.y + 22.), vec2(self.w, 28.))
     }
-    fn tile_rect(&self, col: usize, row: usize) -> Rect {
-        let left_w = if self.quick_actions() == 0 {
-            self.w
+    /// `column` 0 holds Wi-Fi and Bluetooth, 1 the two Windows switches.
+    fn tile_rect(&self, index: usize, column: usize) -> Rect {
+        let half = (self.w - Self::COLUMN_GAP) * 0.5;
+        let (x, w, row) = if self.stacked {
+            (self.x, self.w, column * 2 + index)
+        } else if self.quick_actions() == 0 {
+            (self.x, self.w, index)
         } else {
-            (self.w - Self::GAP) * 0.55
+            (
+                self.x + column as f32 * (half + Self::COLUMN_GAP),
+                half,
+                index,
+            )
         };
-        let (x, w, top, height, step) = match (self.stacked, row) {
-            (true, 0) => (self.x, self.w, 42., 52., 52.),
-            (true, _) => (self.x, self.w, 154., 48., 56.),
-            (false, 0) => (self.x, left_w, 42., 52., 52.),
-            (false, _) => (
-                self.x + left_w + Self::GAP,
-                self.w - left_w - Self::GAP,
-                42.,
-                48.,
-                56.,
-            ),
-        };
-        Rect::from_min_size(pos2(x, self.y + top + col as f32 * step), vec2(w, height))
+        let top = Self::TOP + row as f32 * (Self::CARD + Self::ROW_GAP);
+        Rect::from_min_size(pos2(x, self.y + top), vec2(w, Self::CARD))
     }
     fn slider_card(&self, row: usize) -> Rect {
         let slot = if row == 1 && !self.display { 0 } else { row };
-        let top = self.slider_top() + slot as f32 * 70.;
-        Rect::from_min_size(pos2(self.x, self.y + top), vec2(self.w, 62.))
+        let top = self.slider_top() + slot as f32 * (Self::CARD + Self::SLIDER_GAP);
+        Rect::from_min_size(pos2(self.x, self.y + top), vec2(self.w, Self::CARD))
     }
+    /// Hit area of a slider: its bar, plus room for the knob and the pointer.
     fn slider_rect(&self, row: usize) -> Rect {
         let card = self.slider_card(row);
         Rect::from_min_max(
-            pos2(card.left() + 43., card.top() + 29.),
-            pos2(card.right() - 40., card.top() + 56.),
+            pos2(card.left() + 16. - KNOB_OVERHANG, card.top() + 29.),
+            pos2(card.right() - 16. + KNOB_OVERHANG, card.top() + 56.),
         )
     }
     fn leading_button(&self, row: usize) -> Rect {
         let card = self.slider_card(row);
-        Rect::from_center_size(pos2(card.left() + 22., card.top() + 42.5), vec2(29., 29.))
+        Rect::from_center_size(pos2(card.left() + 26., card.top() + 15.5), vec2(26., 26.))
     }
     fn trailing_button(&self, row: usize) -> Rect {
         let card = self.slider_card(row);
-        Rect::from_center_size(pos2(card.right() - 21., card.top() + 42.5), vec2(27., 27.))
+        Rect::from_center_size(pos2(card.right() - 7., card.top() + 15.5), vec2(14., 24.))
     }
     fn media_rect(&self, bounds: Rect) -> Rect {
-        let top = bounds.top() + self.height() - 4.;
-        Rect::from_min_size(pos2(self.x, top), vec2(self.w, QUICK_MEDIA_HEIGHT - 8.))
+        let top = bounds.top() + self.cards_bottom() + Self::SLIDER_GAP;
+        Rect::from_min_size(
+            pos2(self.x, top),
+            vec2(self.w, QUICK_MEDIA_HEIGHT - Self::SLIDER_GAP),
+        )
     }
 }
 
 fn quick_palette(light: bool) -> Palette {
     let mut p = Palette::new(light);
-    // Neutral material, not the previous opaque blue cards. Near-opaque
-    // shell keeps text legible over bright and patterned wallpapers.
+    // Slate glass from the Control Center design, with a white-tinted twin for
+    // light mode. Near-opaque here; `quick_with_preferences` thins it when a
+    // real blur is underneath.
     if light {
-        p.panel = Color32::from_rgba_unmultiplied(244, 247, 252, 250);
-        p.tile = Color32::from_white_alpha(153);
-        p.border = Color32::from_black_alpha(42);
-        p.text = Color32::from_rgb(32, 32, 35);
-        p.muted = Color32::from_rgb(86, 87, 92);
-        p.accent = Color32::from_rgb(22, 111, 219);
+        p.panel = Color32::from_rgb(242, 242, 242).gamma_multiply(0.98);
+        p.tile = veil(118.0);
+        p.border = veil(165.0);
+        p.text = Color32::from_rgb(32, 32, 32);
+        p.muted = Color32::from_gray(58);
+        p.accent = Color32::from_gray(64);
+        p.on_accent = Color32::WHITE;
+        p.danger = Color32::from_rgb(150, 20, 15);
     } else {
-        p.panel = Color32::from_rgba_unmultiplied(26, 32, 42, 250);
-        p.tile = Color32::from_white_alpha(23);
-        p.border = Color32::from_white_alpha(53);
-        p.text = Color32::from_rgb(246, 246, 248);
-        p.muted = Color32::from_rgb(181, 182, 188);
-        p.accent = Color32::from_rgb(35, 124, 237);
+        p.panel = Color32::from_rgb(28, 28, 28).gamma_multiply(0.98);
+        p.tile = Color32::from_gray(217).gamma_multiply(0.18);
+        p.border = veil(64.0);
+        p.text = Color32::WHITE;
+        p.muted = Color32::from_gray(232);
+        p.accent = Color32::from_gray(217);
+        // The accent is light here, so what sits on it has to be dark.
+        p.on_accent = Color32::from_gray(28);
+        p.danger = Color32::from_rgb(255, 196, 190);
     }
-    p.on_accent = Color32::WHITE;
     p
 }
 
+/// The Control Center's card colour, for the grouped areas of the glass dock.
+pub(crate) fn glass_tile(light: bool) -> Color32 {
+    quick_palette(light).tile
+}
+
+/// Running and focused marks on the dock, neutral like the rest of the glass.
+pub(crate) fn dock_mark(light: bool) -> Color32 {
+    quick_palette(light).accent
+}
+
+/// Keep tint in one layer: `glass_fill` over an untinted blur.
+pub(crate) const QUICK_TINT: u8 = 0;
+
+/// The one fill behind every panel and window, following the dock's own opacity
+/// and transparency so all of them look the same.
+pub(crate) fn glass_fill(settings: &Settings, light: bool) -> Color32 {
+    let [r, g, b] = settings
+        .control_center_tint()
+        .unwrap_or_else(|| crate::dock_features::glass_base(light));
+    let alpha =
+        crate::dock_features::glass_alpha(settings.opacity, settings.glass_transparency, true);
+    Color32::from_rgb(r, g, b).gamma_multiply(alpha.round() / 255.0)
+}
+
+/// Tell the surfaces drawn in this viewport which glass is behind them. `None`
+/// means no blur is showing, so they paint their solid background.
+pub(crate) fn set_surface_glass(ctx: &Context, fill: Option<Color32>) {
+    let id = Id::new(("surface-glass", ctx.viewport_id()));
+    ctx.data_mut(|d| d.insert_temp(id, fill));
+}
+
+fn surface_glass(ctx: &Context) -> Option<Color32> {
+    let id = Id::new(("surface-glass", ctx.viewport_id()));
+    ctx.data(|d| d.get_temp::<Option<Color32>>(id)).flatten()
+}
+/// Opacity of the blur under the Control Center. Windows blurs so strongly that
+/// nothing behind stays recognisable and the panel passes for a solid one, so
+/// the rest of this lets the real windows show through.
+pub(crate) const QUICK_BLUR: f32 = 0.95;
+/// Gaussian standard deviation in DIPs; start at Figma's background blur value and visually verify.
+pub(crate) const QUICK_BLUR_SIGMA: f32 = 48.0;
+
 fn paint_quick_shell(painter: &Painter, rect: Rect, p: Palette) {
     painter.rect_filled(rect, QUICK_RADIUS, p.panel);
-    painter.rect_stroke(rect, QUICK_RADIUS, Stroke::new(1.0_f32, p.border));
-    // One quiet edge highlight: no gradient or fake specular streaks.
-    let inset = rect.shrink(1.);
-    if inset.is_positive() {
-        painter.rect_stroke(
-            inset,
-            QUICK_RADIUS - 1.,
-            Stroke::new(
-                0.6_f32,
-                Color32::from_white_alpha(if quick_light(p) { 120 } else { 14 }),
-            ),
-        );
-    }
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        QUICK_RADIUS - 0.5,
+        Stroke::new(1.0_f32, p.border),
+    );
 }
 
 /// Draw Control Center without side effects unless a control is acted on.
@@ -2207,12 +2334,9 @@ pub(crate) fn quick_with_preferences(
     let light = state.light;
     let mut p = quick_palette(light);
     if native_glass {
-        // Reduce tint only when a native acrylic surface is underneath.
-        p.panel = if light {
-            Color32::from_rgba_unmultiplied(240, 246, 255, 155)
-        } else {
-            Color32::from_rgba_unmultiplied(24, 32, 45, 185)
-        };
+        p.panel = glass_fill(preferences, light);
+    } else if let Some([r, g, b]) = preferences.control_center_tint() {
+        p.panel = Color32::from_rgb(r, g, b).gamma_multiply(0.98);
     }
     paint_quick_shell(ui.painter(), rect, p);
     let mut render = |ui: &mut Ui, bounds: Rect| {
@@ -3144,7 +3268,7 @@ fn quick_content(ui: &mut Ui, l: &QuickLayout, state: &State<'_>, out: &mut Vec<
         } else {
             p.text
         };
-        fitted(ui.painter(), title, notice, 11.5, color);
+        fitted(ui.painter(), title, notice, QUICK_TEXT, color);
         let details = match error_suggestion(notice) {
             Some(hint) => format!("{notice}\n\nWhat to try: {hint}"),
             None => notice.to_owned(),
@@ -3153,7 +3277,7 @@ fn quick_content(ui: &mut Ui, l: &QuickLayout, state: &State<'_>, out: &mut Vec<
             .on_hover_text(details);
     } else {
         // A single restrained heading; no redundant status chips.
-        fitted(ui.painter(), title, "Control Center", 14., p.text);
+        fitted(ui.painter(), title, "Control Center", 17.5, p.text);
     }
     if quick_icon_button(
         ui,
@@ -3234,20 +3358,6 @@ fn quick_tiles(
 
     let wifi_rect = l.tile_rect(0, 0);
     let bt_rect = l.tile_rect(1, 0);
-    quick_module(ui.painter(), wifi_rect.union(bt_rect), p);
-    // Fine separator aligned with labels rather than splitting the whole card.
-    let separator = if quick_light(p) {
-        Color32::from_black_alpha(15)
-    } else {
-        Color32::from_white_alpha(19)
-    };
-    ui.painter().line_segment(
-        [
-            pos2(bt_rect.left() + 43., bt_rect.top()),
-            pos2(bt_rect.right() - 12., bt_rect.top()),
-        ],
-        Stroke::new(1.0_f32, separator),
-    );
     for (rect, t) in [
         (
             wifi_rect,
@@ -3303,7 +3413,6 @@ fn quick_tiles(
             continue;
         }
         let rect = l.tile_rect(if col == 1 && !l.airplane { 0 } else { col }, 1);
-        quick_module(ui.painter(), rect, p);
         let pending = state.native_switches.pending;
         let subtitle = if pending == Some(which) {
             "Applying…"
@@ -3311,9 +3420,8 @@ fn quick_tiles(
             // Cached status is last verified, not a live OS query. Clicking
             // always rereads the actual Windows state before toggling.
             match status {
-                Some(true) => "Last seen on",
-                Some(false) => "Last seen off",
-                None if which == Switch::Airplane => "Try toggle",
+                Some(true) => "On",
+                Some(false) => "Off",
                 None => "Click to toggle",
             }
         };
@@ -3349,6 +3457,10 @@ fn quick_tiles(
     }
 }
 
+const KNOB_RADIUS: f32 = 7.0;
+/// How far the knob may reach past either end of its bar.
+const KNOB_OVERHANG: f32 = 4.0;
+
 /// Pill-shaped track and thumb with the same geometry for pointer and keyboard
 /// input. No native-shell changes: only emit actual user-driven commands.
 fn quick_level(
@@ -3370,9 +3482,8 @@ fn quick_level(
         },
     );
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Slider, enabled, name));
-    let radius = 10.;
-    let x0 = rect.left() + radius;
-    let x1 = (rect.right() - radius).max(x0 + 1.);
+    let x0 = rect.left() + KNOB_RADIUS;
+    let x1 = (rect.right() - KNOB_RADIUS).max(x0 + 1.);
     let current = value.unwrap_or(0).min(100);
     let mut next = current;
     if enabled {
@@ -3405,50 +3516,39 @@ fn quick_level(
     }
     let painter = ui.painter();
     let cy = rect.center().y;
-    let track = Rect::from_min_max(pos2(rect.left(), cy - 8.), pos2(rect.right(), cy + 8.));
-    let rail = if quick_light(p) {
-        Color32::from_black_alpha(32)
+    let track = Rect::from_min_max(
+        pos2(rect.left() + KNOB_OVERHANG, cy - 4.),
+        pos2(rect.right() - KNOB_OVERHANG, cy + 4.),
+    );
+    let (rail, fill) = if quick_light(p) {
+        (Color32::from_black_alpha(60), Color32::from_gray(64))
     } else {
-        Color32::from_black_alpha(61)
+        let bar = Color32::from_gray(217);
+        (bar.gamma_multiply(0.35), bar)
     };
-    painter.rect_filled(track, 8., rail);
+    painter.rect_filled(track, 4., rail);
     if enabled {
         let knob = x0 + (x1 - x0) * (next as f32 / 100.);
-        let fill = if quick_light(p) {
-            Color32::from_rgb(255, 255, 255)
-        } else {
-            Color32::from_rgb(223, 224, 228)
-        };
         let selected = Rect::from_min_max(track.min, pos2(knob, track.bottom()));
         if selected.is_positive() {
-            painter.rect_filled(selected, 8., fill);
+            painter.rect_filled(selected, 4., fill);
         }
         let c = pos2(knob, cy);
-        painter.circle_filled(
-            c + vec2(0., 1.),
-            radius + 0.4,
-            Color32::from_black_alpha(20),
-        );
-        painter.circle_filled(c, radius, Color32::WHITE);
-        painter.circle_stroke(
-            c,
-            radius,
-            Stroke::new(0.65_f32, Color32::from_black_alpha(32)),
-        );
+        painter.circle_filled(c, KNOB_RADIUS, fill);
+        if quick_light(p) {
+            painter.circle_stroke(
+                c,
+                KNOB_RADIUS,
+                Stroke::new(0.8_f32, Color32::from_black_alpha(40)),
+            );
+        }
         if response.has_focus() {
-            focus_ring(painter, rect, 13., p);
+            focus_ring(painter, rect.shrink2(vec2(0., 4.)), 9., p);
         }
         response
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(format!("{name}: {next}%"));
     } else {
-        fitted(
-            painter,
-            rect.shrink2(vec2(8., 0.)),
-            "Unavailable",
-            10.5,
-            p.muted,
-        );
         response.on_hover_text(format!("{name} is unavailable on this device"));
     }
     enabled.then_some(next)
@@ -3495,10 +3595,10 @@ fn quick_sliders(
         let card = l.slider_card(row);
         quick_module(ui.painter(), card, p);
         let title_rect = Rect::from_min_max(
-            pos2(card.left() + 12., card.top() + 6.),
-            pos2(card.right() - 63., card.top() + 25.),
+            pos2(card.left() + 43., card.top() + 6.),
+            pos2(card.right() - 90., card.top() + 25.),
         );
-        fitted(ui.painter(), title_rect, title, 13., p.text);
+        fitted(ui.painter(), title_rect, title, QUICK_TEXT, p.text);
         if row == 0 {
             glyph(
                 ui.painter(),
@@ -3528,16 +3628,15 @@ fn quick_sliders(
             }
         }
         // Values sit in the module's title line, never on the draggable track.
-        if let Some(n) = next {
-            text(
-                ui.painter(),
-                pos2(card.right() - 12., card.top() + 15.5),
-                Align2::RIGHT_CENTER,
-                &format!("{n}%"),
-                11.,
-                p.muted,
-            );
-        }
+        let shown = next.map_or_else(|| "Unavailable".to_owned(), |n| format!("{n}%"));
+        text(
+            ui.painter(),
+            pos2(card.right() - 16., card.top() + 15.5),
+            Align2::RIGHT_CENTER,
+            &shown,
+            QUICK_TEXT,
+            p.text,
+        );
         let output_tip = if row == 1 && !audio.device.trim().is_empty() {
             format!("{tip} · {}", audio.device)
         } else {
@@ -3565,7 +3664,7 @@ fn quick_sliders(
 // DesktopUI settings
 // ---------------------------------------------------------------------------
 
-fn required_artwork() -> [(&'static str, &'static [u8]); 14] {
+fn required_artwork() -> [(&'static str, &'static [u8]); 16] {
     [
         (
             "Application",
@@ -3577,6 +3676,8 @@ fn required_artwork() -> [(&'static str, &'static [u8]); 14] {
         ),
         ("Settings light", settings_app_artwork(true).1),
         ("Settings dark", settings_app_artwork(false).1),
+        ("Recycle Bin empty", recycle_bin_artwork(false).1),
+        ("Recycle Bin full", recycle_bin_artwork(true).1),
         (
             "General light",
             tab_artwork(SettingsTab::System, Palette::new(true)).1,
@@ -4464,6 +4565,13 @@ fn diagnostics_card(ui: &mut Ui, p: Palette) {
     });
 }
 
+/// What the user chose in the welcome window this frame.
+pub(crate) struct WelcomeAction {
+    pub done: bool,
+    pub open_settings: bool,
+    pub import_pins: bool,
+}
+
 pub(crate) fn welcome_window(
     ctx: &Context,
     settings: &Settings,
@@ -4601,11 +4709,18 @@ pub(crate) fn open_whats_new_page(ctx: &Context) {
 }
 
 pub(crate) fn whats_new_window(ctx: &Context, settings: &Settings, light: bool) -> bool {
-    let p = Palette::for_settings(light, !settings.classic_settings_ui);
+    let mut p = Palette::for_settings(light, !settings.classic_settings_ui);
+    if !settings.high_contrast_settings {
+        p = p.on_glass(ctx, light);
+    }
     ctx.set_visuals(p.settings_visuals(light));
     let mut done = ctx.input(|i| i.key_pressed(Key::Escape));
     TopBottomPanel::bottom("whats-new-actions")
-        .frame(Frame::none().fill(p.tile).inner_margin(14.0))
+        .frame(
+            Frame::none()
+                .fill(if p.is_glass() { p.panel } else { p.tile })
+                .inner_margin(14.0),
+        )
         .show(ctx, |ui| {
             p.apply_settings(ui, light);
             ui.horizontal_wrapped(|ui| {
@@ -4782,7 +4897,7 @@ fn control_center_settings(ui: &mut Ui, p: Palette, next: &mut Settings) {
             p,
             &mut next.control_center_blur,
             true,
-            "Frosted glass for Control Center and notifications",
+            "Frosted glass for panels and windows",
         );
     });
 }
@@ -5121,6 +5236,9 @@ fn settings_detail_switch(
     };
     let active = if *value {
         p.accent
+    } else if p.is_glass() {
+        // The white knob has to show on it whatever is behind the glass.
+        Color32::from_black_alpha(if quick_light(p) { 110 } else { 95 })
     } else if quick_light(p) {
         Color32::from_rgb(107, 119, 137)
     } else {
@@ -5159,6 +5277,34 @@ fn factory_settings() -> &'static Settings {
     DEFAULTS.get_or_init(Settings::default)
 }
 
+/// "Reset" beside a setting, underlined while there is something to reset. It is
+/// not disabled otherwise, because egui would fade the text into the glass.
+fn reset_link(ui: &mut Ui, p: Palette, label: &str, changed: bool) -> bool {
+    let (text, sense) = if changed {
+        (
+            RichText::new("Reset").color(p.text).underline(),
+            Sense::click(),
+        )
+    } else {
+        (RichText::new("Reset").color(p.muted), Sense::hover())
+    };
+    let reset = ui
+        .add(Button::new(text).small().frame(false).sense(sense))
+        .on_hover_text(if changed {
+            format!("Reset {label} only")
+        } else {
+            format!("{label} is already at its default")
+        });
+    reset.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            ui.is_enabled() && changed,
+            format!("Reset {label}"),
+        )
+    });
+    changed && reset.clicked()
+}
+
 fn resettable_switch(
     ui: &mut Ui,
     p: Palette,
@@ -5179,22 +5325,7 @@ fn resettable_detail_switch(
     icon: Option<Icon>,
 ) -> Response {
     let reset_button = |ui: &mut Ui, value: &mut bool, response: &mut Response| {
-        let reset = ui
-            .add_enabled(
-                *value != default,
-                Button::new(RichText::new("Reset").color(p.accent))
-                    .small()
-                    .frame(false),
-            )
-            .on_hover_text(format!("Reset {label} only"));
-        reset.widget_info(|| {
-            WidgetInfo::labeled(
-                WidgetType::Button,
-                ui.is_enabled() && *value != default,
-                format!("Reset {label}"),
-            )
-        });
-        if reset.clicked() {
+        if reset_link(ui, p, label, *value != default) {
             *value = default;
             response.mark_changed();
         }
@@ -5227,22 +5358,7 @@ fn setting_heading<T: Copy + PartialEq>(
     ui.horizontal_wrapped(|ui| {
         let response = ui.label(RichText::new(label).strong().color(p.text));
         safety_settings::anchor(ui, &response, label);
-        let reset = ui
-            .add_enabled(
-                *value != default,
-                Button::new(RichText::new("Reset").color(p.accent))
-                    .small()
-                    .frame(false),
-            )
-            .on_hover_text(format!("Reset {label} only"));
-        reset.widget_info(|| {
-            WidgetInfo::labeled(
-                WidgetType::Button,
-                ui.is_enabled() && *value != default,
-                format!("Reset {label}"),
-            )
-        });
-        if reset.clicked() {
+        if reset_link(ui, p, label, *value != default) {
             *value = default;
         }
     });
@@ -5334,6 +5450,8 @@ pub(crate) fn settings_window(
     let mut p = Palette::for_settings(light, modern);
     if settings.high_contrast_settings {
         p = p.high_contrast(light);
+    } else {
+        p = p.on_glass(ctx, light);
     }
     if let Some(destination) = take_settings_link(ctx) {
         *tab = destination;
@@ -5347,7 +5465,7 @@ pub(crate) fn settings_window(
         )
     });
     let mut next = settings.clone();
-    let sidebar = if settings.high_contrast_settings {
+    let sidebar = if settings.high_contrast_settings || p.is_glass() {
         p.panel
     } else if modern {
         if light {
@@ -5411,9 +5529,9 @@ pub(crate) fn settings_window(
                 } else {
                     0.0
                 };
-                let radius = 6.5 + amount * 0.75;
-                // No caption glyphs, even on hover. Tooltips name each action.
+                let radius = 7.0 + amount * 0.75;
                 ui.painter().circle_filled(center, radius, color);
+                window_button_glyph(ui.painter(), center, radius, id, maximized);
                 if response.has_focus() {
                     ui.painter().circle_stroke(
                         center,
@@ -5660,7 +5778,11 @@ pub(crate) fn settings_window(
     }
     if let Some(message) = notice {
         TopBottomPanel::bottom("settings-feedback")
-            .frame(Frame::none().fill(p.tile).inner_margin(12.0))
+            .frame(
+                Frame::none()
+                    .fill(if p.is_glass() { p.panel } else { p.tile })
+                    .inner_margin(12.0),
+            )
             .show(ctx, |ui| {
                 p.apply_settings(ui, light);
                 let failed =
@@ -5744,6 +5866,8 @@ pub fn preferences(
     let mut p = Palette::for_settings(light, !settings.classic_settings_ui);
     if settings.high_contrast_settings {
         p = p.high_contrast(light);
+    } else {
+        p = p.on_glass(ui.ctx(), light);
     }
     p.paint_shell(ui.painter(), rect);
     let mut next = settings.clone();
@@ -5844,20 +5968,25 @@ pub fn preferences(
 // Shared panel scaffolding
 // ---------------------------------------------------------------------------
 
-/// Flat shell for the launcher and drill-down panels.
-fn panel(ui: &mut Ui, rect: Rect, light: bool) -> (Ui, Palette) {
-    panel_with_glass(ui, rect, light, false)
+/// Shared shell for the drill-down panels.
+/// Lets a panel be dragged by its background. Call before drawing the panel, so
+/// every control in it stays on top. The Control Center has no scrolling content
+/// and moves from any empty spot; other pages move by their title row.
+pub(crate) fn panel_grab(ui: &mut Ui, rect: Rect, anywhere: bool) -> Response {
+    let title = Rect::from_min_size(rect.min, vec2(rect.width(), PANEL_PAD + 34.0));
+    let area = if anywhere { rect } else { title };
+    // Click and drag: a drag then only starts once the pointer really moves.
+    let grab = ui.interact(area, Id::new("panel-grab"), Sense::click_and_drag());
+    if grab.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if grab.hover_pos().is_some_and(|p| title.contains(p)) {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+    grab
 }
 
-fn panel_with_glass(ui: &mut Ui, rect: Rect, light: bool, native_glass: bool) -> (Ui, Palette) {
-    let mut p = Palette::new(light);
-    if native_glass {
-        p.panel = if light {
-            Color32::from_rgba_unmultiplied(240, 246, 255, 180)
-        } else {
-            Color32::from_rgba_unmultiplied(24, 32, 45, 205)
-        };
-    }
+fn panel(ui: &mut Ui, rect: Rect, light: bool) -> (Ui, Palette) {
+    let p = Palette::new(light).on_glass(ui.ctx(), light);
     p.paint_shell(ui.painter(), rect);
     let mut inner = ui.new_child(
         UiBuilder::new()
@@ -5871,6 +6000,12 @@ fn panel_with_glass(ui: &mut Ui, rect: Rect, light: bool, native_glass: bool) ->
     (inner, p)
 }
 
+/// A page's title. Selectable text would keep the panel from being dragged by it.
+fn panel_title(ui: &mut Ui, p: Palette, title: &str, size: f32) {
+    let text = RichText::new(title).size(size).strong().color(p.text);
+    ui.add(Label::new(text).selectable(false));
+}
+
 fn header(ui: &mut Ui, p: Palette, title: &str, out: &mut Vec<Command>) {
     ui.horizontal(|ui| {
         if ui
@@ -5880,7 +6015,7 @@ fn header(ui: &mut Ui, p: Palette, title: &str, out: &mut Vec<Command>) {
         {
             out.push(Command::Quick);
         }
-        ui.label(RichText::new(title).size(19.0).strong().color(p.text));
+        panel_title(ui, p, title, 19.0);
     });
 }
 
@@ -6844,23 +6979,42 @@ pub(crate) fn icon_tile(
 }
 
 fn paint_embedded_icon(p: &Painter, rect: Rect, key: &str, bytes: &[u8]) -> bool {
+    paint_embedded(p, rect, key, bytes, false, 1.0)
+}
+
+/// `fitted` artwork fills its slot exactly like an application icon.
+fn paint_embedded(
+    p: &Painter,
+    rect: Rect,
+    key: &str,
+    bytes: &[u8],
+    fitted: bool,
+    alpha: f32,
+) -> bool {
     // Cache the supplied artwork in egui, including for launcher and update pages.
-    let id = Id::new(("embedded-icon", key));
+    let edge = if fitted {
+        crate::platform::icons::texture_edge()
+    } else {
+        0
+    };
+    let id = Id::new(("embedded-icon", key, edge));
     let ctx = p.ctx();
     let cached = ctx.data_mut(|d| d.get_temp::<Option<TextureHandle>>(id));
     let texture = cached.unwrap_or_else(|| {
         let loaded = ::image::load_from_memory_with_format(bytes, ::image::ImageFormat::Ico)
             .ok()
             .map(|image| {
-                let rgba = image.into_rgba8();
-                ctx.load_texture(
-                    key,
+                let mut rgba = image.into_rgba8();
+                let pixels = if fitted {
+                    crate::icon_art::premultiply(&mut rgba);
+                    fitted_icon(&crate::icon_art::trim(rgba))
+                } else {
                     ColorImage::from_rgba_unmultiplied(
                         [rgba.width() as usize, rgba.height() as usize],
                         rgba.as_raw(),
-                    ),
-                    TextureOptions::LINEAR,
-                )
+                    )
+                };
+                ctx.load_texture(key, pixels, ICON_TEXTURE)
             });
         ctx.data_mut(|d| d.insert_temp(id, loaded.clone()));
         loaded
@@ -6870,11 +7024,50 @@ fn paint_embedded_icon(p: &Painter, rect: Rect, key: &str, bytes: &[u8]) -> bool
             texture.id(),
             rect,
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
+            Color32::WHITE.gamma_multiply(alpha),
         );
         return true;
     }
     false
+}
+
+fn recycle_bin_artwork(full: bool) -> (&'static str, &'static [u8]) {
+    if full {
+        (
+            "recycle-bin-full",
+            include_bytes!(concat!(env!("OUT_DIR"), "/RecycleBin-Full.ico")),
+        )
+    } else {
+        (
+            "recycle-bin-empty",
+            include_bytes!(concat!(env!("OUT_DIR"), "/RecycleBin-Empty.ico")),
+        )
+    }
+}
+
+/// The dock's Recycle Bin. Its ribs turn blue while the bin holds files.
+/// Returns false when the artwork is missing.
+pub(crate) fn recycle_bin_icon(p: &Painter, rect: Rect, full: bool, alpha: f32) -> bool {
+    let (key, bytes) = recycle_bin_artwork(full);
+    paint_embedded(p, rect, key, bytes, true, alpha)
+}
+
+#[cfg(test)]
+#[test]
+fn dock_artwork_decodes_at_full_size() {
+    for (name, bytes) in required_artwork() {
+        if name == "Start" || name.starts_with("Settings ") || name.starts_with("Recycle Bin") {
+            let art = ::image::load_from_memory_with_format(bytes, ::image::ImageFormat::Ico)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((art.width(), art.height()), (256, 256), "{name}");
+            assert_eq!(
+                art.to_rgba8().get_pixel(0, 0)[3],
+                0,
+                "{name} needs a transparent background"
+            );
+        }
+    }
+    assert_ne!(recycle_bin_artwork(true), recycle_bin_artwork(false));
 }
 
 fn settings_app_artwork(light: bool) -> (&'static str, &'static [u8]) {
@@ -6910,10 +7103,47 @@ fn settings_artwork_follows_theme() {
     );
 }
 
+/// The DesktopUI logo, with the settings artwork as fallback.
+fn app_logo(p: &Painter, rect: Rect, light: bool, shape: IconShape) {
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/DesktopUI.ico"));
+    if !paint_embedded(p, rect, "desktopui-logo", bytes, true, 1.0) {
+        settings_app_icon(p, rect, light, shape);
+    }
+}
+
+/// The mark on a round window button: a cross, a line, or two corners that
+/// point outwards (enlarge) or inwards (restore).
+fn window_button_glyph(p: &Painter, center: Pos2, radius: f32, id: &str, maximized: bool) {
+    let ink = Color32::from_black_alpha(165);
+    let line = Stroke::new(radius * 0.2, ink);
+    let arm = radius * 0.38;
+    match id {
+        "close" => {
+            p.line_segment([center - vec2(arm, arm), center + vec2(arm, arm)], line);
+            p.line_segment([center - vec2(arm, -arm), center + vec2(arm, -arm)], line);
+        }
+        "minimize" => {
+            let arm = radius * 0.5;
+            p.line_segment([center - vec2(arm, 0.0), center + vec2(arm, 0.0)], line);
+        }
+        _ => {
+            for side in [-1.0_f32, 1.0] {
+                let at = |x: f32, y: f32| center + vec2(x, y) * radius * side;
+                let corner = if maximized {
+                    vec![at(0.08, 0.08), at(0.58, 0.08), at(0.08, 0.58)]
+                } else {
+                    vec![at(0.46, 0.46), at(-0.14, 0.46), at(0.46, -0.14)]
+                };
+                p.add(Shape::convex_polygon(corner, ink, Stroke::NONE));
+            }
+        }
+    }
+}
+
 /// Theme-specific DesktopUI settings artwork, with an original drawn gear as fallback.
 pub fn settings_app_icon(p: &Painter, rect: Rect, light: bool, shape: IconShape) {
     let (key, bytes) = settings_app_artwork(light);
-    if paint_embedded_icon(p, rect, key, bytes) {
+    if paint_embedded(p, rect, key, bytes, true, 1.0) {
         return;
     }
     let size = rect.width().min(rect.height());
@@ -8021,7 +8251,7 @@ fn launcher_search_box(
             .font(FontId::proportional(13.5))
             .id(Id::new("launcher-search"))
             .char_limit(256)
-            .hint_text("Search apps"),
+            .hint_text(RichText::new("Search apps").color(p.muted)),
     );
     if response.has_focus() {
         row.painter()
@@ -8256,12 +8486,7 @@ pub fn tray_panel(
 ) {
     let (mut ui, p) = panel(ui, rect, light);
     p.apply_settings(&mut ui, light);
-    ui.label(
-        RichText::new("System tray")
-            .size(21.0)
-            .strong()
-            .color(p.text),
-    );
+    panel_title(&mut ui, p, "System tray", 21.0);
     let bounds = rect.shrink(PANEL_PAD);
     let _ = scroll_body(&mut ui, bounds, 0.0, "dedicated-system-tray", |ui| {
         settings_card(ui, p, "System controls", |ui| {
@@ -8932,12 +9157,12 @@ mod tests {
         };
         draw(vec![], &media, &mut actions);
         assert!(actions.is_empty());
-        let cover = layout.artwork.unwrap().center();
+        assert!(layout.artwork.is_none());
         let title = layout.title.unwrap().center();
         let artist = layout.artist.unwrap().center();
         let open = layout.open_area().unwrap();
-        assert!(open.contains(cover) && open.contains(title) && open.contains(artist));
-        for position in [cover, title, artist, open.center()] {
+        assert!(open.contains(title) && open.contains(artist));
+        for position in [title, artist, open.center()] {
             click(position, |events| draw(events, &media, &mut actions));
             assert_eq!(actions, [MediaStripAction::OpenSource]);
             actions.clear();
@@ -8957,6 +9182,28 @@ mod tests {
                 actions.is_empty(),
                 "right-click must only move the dock player"
             );
+        }
+        // A video in a browser pops out from its icon; the text still opens the app.
+        let video = NowPlaying {
+            source_id: "Chrome".into(),
+            kind: crate::media_kind::Kind::Video,
+            ..media.clone()
+        };
+        let song = NowPlaying {
+            kind: crate::media_kind::Kind::Music,
+            ..video.clone()
+        };
+        let mut video_layout = MediaLayout::new(rect).unwrap();
+        let cover = video_layout.reserve_pip(rect).unwrap().center();
+        for (media, position, expected) in [
+            (&video, cover, MediaStripAction::PictureInPicture),
+            (&video, title, MediaStripAction::OpenSource),
+            (&song, cover, MediaStripAction::OpenSource),
+        ] {
+            draw(vec![], media, &mut actions); // lay out before clicking
+            click(position, |events| draw(events, media, &mut actions));
+            assert_eq!(actions, [expected]);
+            actions.clear();
         }
         click(layout.previous.unwrap().center(), |events| {
             draw(events, &media, &mut actions)
@@ -8995,7 +9242,7 @@ mod tests {
         actions.clear();
         media.source_id.clear();
         draw(vec![], &media, &mut actions);
-        click(cover, |events| draw(events, &media, &mut actions));
+        click(title, |events| draw(events, &media, &mut actions));
         assert!(
             actions.is_empty(),
             "unknown source must not emit an open action"
@@ -9009,7 +9256,7 @@ mod tests {
                 let reserved = media_slot_width(room, 115.0, height);
                 let rect = Rect::from_min_size(Pos2::ZERO, vec2(reserved - 8.0, height));
                 let layout = MediaLayout::new(rect).unwrap();
-                assert_eq!(media_strip_has_cover(rect), rect.width() >= 120.0);
+                assert!(!media_strip_has_cover(rect));
                 if let Some(open) = layout.open_area() {
                     assert!(rect.contains_rect(open));
                     for control in [layout.previous, Some(layout.play_pause), layout.next]
@@ -9104,6 +9351,126 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn glass_panel_keeps_design_alpha_and_unavailable_levels_emit_nothing() {
+        for light in [false, true] {
+            for native in [false, true] {
+                let ctx = Context::default();
+                let rect = Rect::from_min_size(pos2(10., 10.), vec2(QUICK_WIDTH, QUICK_HEIGHT));
+                let layout = QuickLayout::new(rect);
+                let mut commands = Vec::new();
+                let mut frame = |events| {
+                    let output = ctx.run(
+                        RawInput {
+                            screen_rect: Some(rect.expand(10.)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default()
+                                .frame(Frame::none())
+                                .show(ctx, |ui| {
+                                    quick_with_media(
+                                        ui,
+                                        rect,
+                                        State {
+                                            power: &PowerState::default(),
+                                            audio: &AudioState::default(),
+                                            net: &NetState::default(),
+                                            radios: &RadioSnapshot::default(),
+                                            native_switches: Default::default(),
+                                            brightness: None,
+                                            health: None,
+                                            notice: None,
+                                            light,
+                                        },
+                                        native,
+                                        false,
+                                        None,
+                                        None,
+                                        &mut commands,
+                                    );
+                                });
+                        },
+                    );
+                    let shell = output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Rect(r) if r.rect == rect && r.fill != Color32::TRANSPARENT => {
+                                Some(r)
+                            }
+                            _ => None,
+                        })
+                        .expect("Control Center shell");
+                    assert_eq!(shell.fill.a(), if native { 89 } else { 250 });
+                    assert_eq!(shell.rounding, Rounding::same(QUICK_RADIUS));
+                };
+                frame(vec![]);
+                for row in [0, 1] {
+                    click(layout.slider_rect(row).center(), &mut frame);
+                }
+                click(layout.leading_button(1).center(), &mut frame);
+                assert!(
+                    commands.is_empty(),
+                    "Unavailable controls emitted {commands:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bluetooth_and_sound_controls_emit_real_commands() {
+        let ctx = Context::default();
+        let mut commands = vec![];
+        simulate_quick(&ctx, vec![], &mut commands, false);
+        let layout = QuickLayout::new(Rect::from_min_size(
+            pos2(10., 10.),
+            vec2(QUICK_WIDTH, QUICK_HEIGHT),
+        ));
+        click(
+            layout.tile_rect(1, 0).left_center() + vec2(40., 0.),
+            |events| simulate_quick(&ctx, events, &mut commands, false),
+        );
+        assert!(matches!(commands.as_slice(), [Command::Bluetooth(false)]));
+        commands.clear();
+        click(layout.leading_button(1).center(), |events| {
+            simulate_quick(&ctx, events, &mut commands, false)
+        });
+        assert!(matches!(commands.as_slice(), [Command::Mute]));
+        for (row, page) in [(0, Page::Display), (1, Page::Sound)] {
+            commands.clear();
+            click(layout.trailing_button(row).center(), |events| {
+                simulate_quick(&ctx, events, &mut commands, false)
+            });
+            assert!(matches!(commands.as_slice(), [Command::View(found)] if *found == page));
+        }
+    }
+
+    #[test]
+    fn control_center_keeps_the_proportions_of_its_design() {
+        // Positions in the 590 by 711 design, scaled to the panel's width.
+        let scale = QUICK_WIDTH / 590.0;
+        let l = QuickLayout::new(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(QUICK_WIDTH, QUICK_HEIGHT),
+        ));
+        assert_eq!(l.height(), QUICK_HEIGHT);
+        for (found, design) in [
+            (l.tile_rect(0, 0), [45., 122., 289., 226.]),
+            (l.tile_rect(0, 1), [309., 122., 553., 226.]),
+            (l.tile_rect(1, 0), [45., 252., 289., 356.]),
+            (l.tile_rect(1, 1), [309., 252., 553., 356.]),
+            (l.slider_card(0), [45., 403., 553., 507.]),
+            (l.slider_card(1), [45., 541., 553., 645.]),
+        ] {
+            let found = [found.left(), found.top(), found.right(), found.bottom()];
+            for (a, b) in found.into_iter().zip(design) {
+                assert!((a - b * scale).abs() < 2.0, "{a} instead of {}", b * scale);
             }
         }
     }
@@ -9336,7 +9703,9 @@ mod tests {
         commands.clear();
         for (row, expected) in [(0, 20u8), (1, 80u8)] {
             let slider = l.slider_rect(row);
-            let x = slider.left() + 10. + (slider.width() - 20.) * expected as f32 / 100.;
+            let x = slider.left()
+                + KNOB_RADIUS
+                + (slider.width() - 2. * KNOB_RADIUS) * expected as f32 / 100.;
             let at = pos2(x, slider.center().y);
             let ctx = Context::default();
             simulate_quick(&ctx, vec![], &mut commands, true);
@@ -10718,12 +11087,11 @@ pub fn notification_panel(
     icons: &HashMap<String, TextureHandle>,
     history: &[NotificationActivity],
     quiet: bool,
-    native_glass: bool,
     animate: bool,
     update: Option<&UpdateStatus>,
     out: &mut Vec<Command>,
 ) {
-    let (mut ui, p) = panel_with_glass(ui, rect, light, native_glass);
+    let (mut ui, p) = panel(ui, rect, light);
     ui.spacing_mut().item_spacing = vec2(8.0, 9.0);
     ui.horizontal(|ui| {
         let (icon, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
@@ -10731,12 +11099,7 @@ pub fn notification_panel(
             .rect_filled(icon, 10.0, p.accent.gamma_multiply(0.15));
         notification_bell(ui.painter(), icon.center(), p.accent, 0.9);
         ui.vertical(|ui| {
-            ui.label(
-                RichText::new("Notifications")
-                    .size(20.0)
-                    .strong()
-                    .color(p.text),
-            );
+            panel_title(ui, p, "Notifications", 20.0);
             if !rows.is_empty() {
                 ui.label(
                     RichText::new(format!(
@@ -11122,7 +11485,6 @@ fn notifications_render_without_dispatching_actions() {
                                 &history,
                                 false,
                                 false,
-                                false,
                                 Some(&status),
                                 &mut actions,
                             );
@@ -11131,6 +11493,76 @@ fn notifications_render_without_dispatching_actions() {
             );
             assert!(actions.is_empty());
             assert!(!result.shapes.is_empty());
+        }
+    }
+}
+
+/// Text stays readable on the glass whatever is behind it, in both themes.
+#[cfg(test)]
+#[test]
+fn glass_text_is_readable_over_any_window() {
+    fn luminance(rgb: [f32; 3]) -> f32 {
+        let linear = rgb.map(|v| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+    }
+    // egui colours are premultiplied, so this is how they land on the screen.
+    let over = |c: Color32, under: [f32; 3]| {
+        let [r, g, b, a] = c.to_array().map(|v| f32::from(v) / 255.0);
+        [r, g, b]
+            .into_iter()
+            .zip(under)
+            .map(|(top, below)| top + below * (1.0 - a))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    };
+    let contrast = |c: Color32, under: [f32; 3]| {
+        let (a, b) = (luminance(over(c, under)), luminance(under));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    for light in [false, true] {
+        let mut p = quick_palette(light);
+        p.panel = glass_fill(&Settings::default(), light);
+        assert!(p.is_glass());
+        let off = p.settings_visuals(light).gray_out(p.text);
+        // The small panels start from egui's own colours instead.
+        let mut panel_visuals = if light {
+            Visuals::light()
+        } else {
+            Visuals::dark()
+        };
+        p.apply_visuals(&mut panel_visuals);
+        assert_eq!(panel_visuals.gray_out(p.text), off);
+        for step in 0..=20 {
+            let window = step as f32 / 20.0;
+            let blurred = crate::dock_features::glass_backdrop(window, light);
+            // The blur is slightly transparent and lets a little through unchanged.
+            let behind = QUICK_BLUR * blurred + (1.0 - QUICK_BLUR) * window;
+            let panel = over(p.panel, [behind; 3]);
+            for (what, ground) in [
+                ("panel", panel),
+                ("card", over(p.tile, panel)),
+                ("active card", over(quick_active(p), panel)),
+            ] {
+                for (name, color, least) in [
+                    ("text", p.text, 4.0),
+                    ("muted", p.muted, 3.2),
+                    ("danger", p.danger, 2.6),
+                    ("turned off", off, 1.6),
+                ] {
+                    let c = contrast(color, ground);
+                    assert!(
+                        c >= least,
+                        "light {light}, window {window}: {name} on {what} is {c:.2}"
+                    );
+                }
+            }
         }
     }
 }

@@ -1846,7 +1846,7 @@ pub(super) fn search(ui: &mut Ui, p: Palette, tab: &mut SettingsTab) {
         .data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
     ui.add(
         TextEdit::singleline(&mut query)
-            .hint_text("Find an individual setting…")
+            .hint_text(RichText::new("Find an individual setting…").color(p.muted))
             .desired_width(f32::INFINITY)
             .char_limit(100),
     );

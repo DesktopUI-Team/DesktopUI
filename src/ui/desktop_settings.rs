@@ -142,6 +142,7 @@ pub(super) fn reset_appearance(next: &mut Settings) {
     next.adaptive_glass = d.adaptive_glass;
     next.custom_tint = d.custom_tint;
     next.tint = d.tint;
+    next.tint_control_center = d.tint_control_center;
     next.indicator_style = d.indicator_style;
     next.animation_speed = d.animation_speed;
     next.animation_profile = d.animation_profile;
@@ -257,12 +258,19 @@ pub(super) fn dock_appearance_preview(ui: &mut Ui, p: Palette, settings: &Settin
         } else {
             Color32::from_rgb(53, 58, 65)
         }
+    } else if settings.effective_glass() {
+        let [r, g, b] = crate::dock_features::glass_base(light);
+        Color32::from_rgb(r, g, b)
     } else {
         let [r, g, b] = dock_base_rgb(light, settings.dock_style);
         Color32::from_rgb(r, g, b)
     };
-    let opacity_factor = if settings.effective_glass() {
-        2.35 - 0.85 * f32::from(settings.glass_transparency) / 100.0
+    let alpha = if settings.effective_glass() {
+        crate::dock_features::glass_alpha(
+            settings.opacity,
+            settings.glass_transparency,
+            settings.dock_glass_blur && !settings.low_resource_mode,
+        )
     } else {
         2.55
     };
@@ -634,18 +642,6 @@ pub(super) fn appearance_tab(
                             "Legacy dock icon reflections",
                         );
                     });
-                    ui.add_enabled_ui(
-                        matches!(next.dock_style, DockStyle::Modern | DockStyle::Glass),
-                        |ui| {
-                            resettable_switch(
-                                ui,
-                                p,
-                                &mut next.adaptive_glass,
-                                factory_settings().adaptive_glass,
-                                "Adaptive glass tint",
-                            );
-                        },
-                    );
                     setting_heading(
                         ui,
                         p,
@@ -1400,6 +1396,14 @@ pub(super) fn appearance_tab(
                     "Copies regular local files up to 512 MB. Originals are retained and existing files are never overwritten.",None);
             });
             settings_card(ui, p, "Pinning and application behavior", |ui| {
+                if ui
+                    .button("Import pinned apps from Windows taskbar")
+                    .clicked()
+                {
+                    out.push(Command::ImportTaskbarPins);
+                }
+                msg(ui, p, "Adds your taskbar's pinned apps to the dock. Your taskbar and current dock apps stay as they are.");
+                ui.separator();
                 resettable_switch(
                     ui,
                     p,
@@ -2056,7 +2060,7 @@ fn app_rules(ui: &mut Ui, p: Palette, next: &mut Settings, icons: bool) {
     ui.horizontal(|ui| {
         ui.add(
             TextEdit::singleline(&mut path)
-                .hint_text("Application executable path")
+                .hint_text(RichText::new("Application executable path").color(p.muted))
                 .desired_width((ui.available_width() - 64.0).max(80.0)),
         );
         let candidate = PathBuf::from(path.trim().trim_matches('"'));
@@ -2092,7 +2096,10 @@ fn app_rules(ui: &mut Ui, p: Palette, next: &mut Settings, icons: bool) {
                 if icons {
                     let mut icon = rule.icon.to_string_lossy().into_owned();
                     if ui
-                        .add(TextEdit::singleline(&mut icon).hint_text("C:\\Icons\\app.ico"))
+                        .add(
+                            TextEdit::singleline(&mut icon)
+                                .hint_text(RichText::new("C:\\Icons\\app.ico").color(p.muted)),
+                        )
                         .changed()
                     {
                         rule.icon = PathBuf::from(icon.trim_matches('"'));
@@ -2183,7 +2190,7 @@ fn app_rules(ui: &mut Ui, p: Palette, next: &mut Settings, icons: bool) {
                     ui.label("Launcher search alias");
                     ui.add(
                         TextEdit::singleline(&mut rule.launch_alias)
-                            .hint_text("e.g. work browser")
+                            .hint_text(RichText::new("e.g. work browser").color(p.muted))
                             .char_limit(48),
                     );
                     ui.label("Click behavior");

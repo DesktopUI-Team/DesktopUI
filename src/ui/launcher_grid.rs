@@ -80,10 +80,10 @@ fn merge(saved: &[LauncherTile], apps: &HashMap<String, &LauncherEntry>) -> Vec<
 }
 
 // Shared look for the launcher: frosted surfaces, soft hairlines, one accent.
-const ACCENT: Color32 = Color32::from_rgb(122, 168, 255);
+const ACCENT: Color32 = Color32::from_rgb(217, 217, 217);
 
 fn frost(alpha: u8) -> Color32 {
-    Color32::from_white_alpha(alpha)
+    veil(f32::from(alpha))
 }
 
 /// Pill-shaped translucent buttons and fields for everything inside `ui`.
@@ -141,13 +141,20 @@ pub fn launcher(
 ) {
     let mut p = Palette::new(false);
     p.tile = Color32::from_rgba_unmultiplied(255, 255, 255, 35);
-    p.border = Color32::from_white_alpha(42);
+    p.border = frost(42);
+    p.text = Color32::WHITE;
+    p.muted = Color32::from_gray(232);
     let (available, progress) = ui
         .ctx()
         .data(|d| d.get_temp::<(Rect, f32)>(Id::new("primary-launcher-presentation")))
         .unwrap_or((rect, 1.0));
-    // The backdrop is always opaque: a see-through launcher looks like it vanished.
-    paint_wallpaper(ui, rect);
+    // Without the blur the backdrop is opaque: a launcher over sharp windows is
+    // unreadable and looks like it vanished.
+    if let Some(fill) = surface_glass(ui.ctx()) {
+        ui.painter().rect_filled(rect, 0.0, fill);
+    } else {
+        paint_wallpaper(ui, rect);
+    }
     // Keep launcher hit testing out of the dock's reserved strip. Wallpaper
     // is painted above on the root, but all launcher widgets use this child.
     let mut launcher_ui = sub_ui(ui, available);
@@ -157,7 +164,7 @@ pub fn launcher(
     let mut content = sub_ui(ui, bounds);
     p.apply_settings(&mut content, false);
     modern_style(&mut content);
-    content.set_opacity(0.6 + 0.4 * progress);
+    content.set_opacity(0.15 + 0.85 * progress);
     let _ = light;
     input.search_kind = SearchKind::Apps;
     let mut excluded: HashSet<_> = settings
@@ -521,11 +528,11 @@ pub fn launcher(
         page,
         if animate { 0.18 } else { 0.0 },
     );
-    let slide = vec2(
-        (page - shown).clamp(-1.0, 1.0) * 90.0,
-        (1.0 - progress) * 16.0,
-    );
-    let tiles = sub_ui(&mut content, grid);
+    // Fast start, gentle arrival; the incoming page fades in as it settles.
+    let left = (page - shown).clamp(-1.0, 1.0).powi(3);
+    let slide = vec2(left * 110.0, (1.0 - progress) * 18.0);
+    let mut tiles = sub_ui(&mut content, grid);
+    tiles.multiply_opacity(1.0 - 0.85 * left.abs());
     for (slot, (index, tile)) in visible
         .iter()
         .skip(input.launcher_page * capacity)

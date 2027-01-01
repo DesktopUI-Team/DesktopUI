@@ -23,6 +23,8 @@ pub mod battery;
 pub mod bluetooth;
 #[path = "devices/brightness.rs"]
 pub mod brightness;
+#[path = "devices/browser_media.rs"]
+pub(crate) mod browser_media;
 #[path = "desktop/clickaway.rs"]
 pub mod clickaway;
 #[path = "desktop/compatibility.rs"]
@@ -67,6 +69,8 @@ pub mod shell;
 pub(crate) mod shell_worker;
 #[path = "desktop/taskbar.rs"]
 pub mod taskbar;
+#[path = "desktop/taskbar_pins.rs"]
+pub(crate) mod taskbar_pins;
 #[path = "desktop/taskbar_visibility.rs"]
 pub mod taskbar_visibility;
 #[path = "desktop/theme.rs"]
