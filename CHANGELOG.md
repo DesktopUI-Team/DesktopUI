@@ -1,5 +1,12 @@
 # A Smoother Launcher, Better Updates & Release Fixes
 
+## Control Center connectivity and motion fixes
+- Keep Wi-Fi and Bluetooth radio switches available while their device lists are scanning, and route secondary-panel actions and confirmations through the originating panel.
+- Add a Connect action for paired Bluetooth devices that opens Windows Bluetooth settings, where Windows manages generic device connections.
+- Keep motion preferences configurable when animation, reduced-motion or low-resource settings are active; align adaptive effects and battery-related frame limits with their selected settings.
+- Let the Adaptive activity profile follow the active display refresh rate while preserving explicit profile limits and user frame-rate caps.
+- Add regression coverage for power-saving effect limits, radio toggles during scans and the paired-device Bluetooth settings action.
+
 ## Dock reliability, window overview and activity improvements
 - Added Genie, Scale, Glide and Windows-only window transitions. The two simple custom styles use one real DWM surface; Genie adapts its strip count to source dimensions, hardware constraints and cross-display travel. Failed previews release the optional native-animation lease on the existing worker instead of leaving Windows motion suppressed. The already-completed Windows action cannot be animated retroactively.
 - Reuse and shrink hidden compositor destinations after flights and preview dismissal; release all thumbnail relationships and compare full native window identities during preview updates. Separate minimized-window tiles retain their app icons at rest, with real on-demand previews and restoration when available. This avoids permanently registering a live thumbnail per minimized window.

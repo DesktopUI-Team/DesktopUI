@@ -390,6 +390,7 @@ fn desktop_change_needs_confirmation(old: &Settings, next: &Settings) -> bool {
 
 pub struct DockApp {
     hwnd: HWND,
+    confirmation_owner: Option<HWND>,
     rx: broadcast::Receiver<Event>,
     settings: Settings,
     writer: crate::settings_writer::Writer,
@@ -752,6 +753,7 @@ impl DockApp {
         );
         let mut this = Self {
             hwnd,
+            confirmation_owner: None,
             rx,
             settings,
             safe_mode,
@@ -3248,11 +3250,10 @@ impl DockApp {
     fn dock_effects_constrained(&self) -> bool {
         self.settings.low_resource_mode
             || self.settings.performance_profile.constrained()
-            || self.environment.cpu_constrained
-            || self.environment.memory_constrained
+            || (self.settings.adaptive_effects
+                && (self.environment.cpu_constrained || self.environment.memory_constrained))
             || self.environment.remote
             || self.gaming_active
-            || self.power.battery_saver
     }
 
     fn dock_lightweight_effects(&self) -> bool {
@@ -3290,16 +3291,14 @@ impl DockApp {
             .fold(first, |limit, (_, m)| limit.min(hz(m)));
         let constrained = self.dock_effects_constrained()
             || self.activity.user_idle
-            || self.environment.remote
             || self.presentation
-            || (self.settings.battery_saver_mode && self.power.battery_saver)
-            || (self.settings.adaptive_effects
-                && (self.settings.low_resource_mode
-                    || self.gaming_active
-                    || self.power.battery_saver
-                    || (self.power.ac_known
-                        && !self.power.ac_online
-                        && self.settings.battery_saver_mode)));
+            || crate::dock_features::power_saving_effects_constrained(
+                self.settings.battery_saver_mode,
+                self.settings.adaptive_effects,
+                self.power.battery_saver,
+                self.power.ac_known,
+                self.power.ac_online,
+            );
         let configured = self.settings.frame_rate_limit;
         let profile_limit = match self.settings.performance_profile {
             crate::performance::Profile::Balanced => {
@@ -6556,12 +6555,14 @@ impl DockApp {
         }
     }
     fn confirm_system_change(&self, title: &str, detail: &str) -> bool {
-        // Prefer the actual foreground Settings window when it owns the action.
-        // Keep the existing dock owner as a fallback (including menu actions).
-        let foreground = appearance::foreground_window();
-        let owner = appearance::owned_viewport("DesktopUI Settings")
-            .filter(|hwnd| foreground == Some(hwnd.0 as isize))
-            .unwrap_or(self.hwnd);
+        let owner = self.confirmation_owner.unwrap_or_else(|| {
+            // Prefer the actual foreground Settings window when it owns the action.
+            // Keep the existing dock owner as a fallback (including menu actions).
+            let foreground = appearance::foreground_window();
+            appearance::owned_viewport("DesktopUI Settings")
+                .filter(|hwnd| foreground == Some(hwnd.0 as isize))
+                .unwrap_or(self.hwnd)
+        });
         shell::confirm_user_action(
             owner,
             title,
@@ -6629,6 +6630,16 @@ impl DockApp {
     }
 
     fn control(&mut self, cmd: Control, ctx: &Context) {
+        self.control_for_window(cmd, ctx, self.hwnd);
+    }
+
+    fn control_for_window(&mut self, cmd: Control, ctx: &Context, owner: HWND) {
+        let previous_owner = self.confirmation_owner.replace(owner);
+        self.control_inner(cmd, ctx);
+        self.confirmation_owner = previous_owner;
+    }
+
+    fn control_inner(&mut self, cmd: Control, ctx: &Context) {
         match cmd {
             Control::OpenCalendar => {
                 self.calendar_open = true;

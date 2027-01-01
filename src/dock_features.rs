@@ -661,6 +661,17 @@ pub fn frame_budget(display_hz: u32, requested_hz: u32, constrained: bool) -> Du
     Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(hz)))
 }
 
+pub fn power_saving_effects_constrained(
+    battery_saver_mode: bool,
+    adaptive_effects: bool,
+    battery_saver: bool,
+    ac_known: bool,
+    ac_online: bool,
+) -> bool {
+    (battery_saver && (battery_saver_mode || adaptive_effects))
+        || (battery_saver_mode && ac_known && !ac_online)
+}
+
 /// Three bounded curves; the existing Gaussian remains the default.
 pub fn magnification_curve(distance: f32, radius: f32, strength: f32, curve: u8) -> f32 {
     let x = (distance.abs() / radius.max(1.0)).clamp(0.0, 100.0);
@@ -1094,6 +1105,27 @@ fn display_frame_budget_never_exceeds_refresh() {
     assert_eq!(frame_budget(120, 0, true), frame_budget(30, 0, false));
     assert_eq!(frame_budget(0, 0, false), frame_budget(30, 0, false));
 }
+
+#[cfg(test)]
+#[test]
+fn power_saving_effect_limits_follow_the_preferences() {
+    assert!(power_saving_effects_constrained(
+        true, false, true, true, true
+    ));
+    assert!(power_saving_effects_constrained(
+        false, true, true, true, true
+    ));
+    assert!(power_saving_effects_constrained(
+        true, false, false, true, false
+    ));
+    assert!(!power_saving_effects_constrained(
+        false, false, true, true, true
+    ));
+    assert!(!power_saving_effects_constrained(
+        false, false, false, true, false
+    ));
+}
+
 #[cfg(test)]
 #[test]
 fn all_magnification_curves_are_bounded() {

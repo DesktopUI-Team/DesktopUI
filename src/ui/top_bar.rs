@@ -1360,11 +1360,18 @@ impl DockApp {
         self.settings.low_resource_mode
             || self.settings.performance_profile.constrained()
             || self.environment.remote
-            || (self.settings.adaptive_effects && self.power.battery_saver)
+            || crate::dock_features::power_saving_effects_constrained(
+                self.settings.battery_saver_mode,
+                self.settings.adaptive_effects,
+                self.power.battery_saver,
+                self.power.ac_known,
+                self.power.ac_online,
+            )
             || self.settings.notch_motion.lightweight(
-                few_threads
-                    || self.environment.memory_constrained
-                    || self.environment.cpu_constrained,
+                self.settings.adaptive_effects
+                    && (few_threads
+                        || self.environment.memory_constrained
+                        || self.environment.cpu_constrained),
             )
     }
 
@@ -1390,18 +1397,23 @@ impl DockApp {
     /// global frame cap. Adaptive/lightweight effects can run at 30 Hz
     /// without slowing the elapsed-time animation itself.
     pub(super) fn activity_animation_interval(&self, mon: Mon) -> Duration {
-        let cap = if self.activity_lightweight() {
+        let profile_cap = if self.activity_lightweight() {
             30
-        } else if self.settings.performance_profile == crate::performance::Profile::Quality
-            && self.settings.notch_motion != NotchMotion::Fast
-        {
-            90
         } else {
-            60
+            match self.settings.performance_profile {
+                crate::performance::Profile::Balanced => 60,
+                crate::performance::Profile::Quality
+                    if self.settings.notch_motion != NotchMotion::Fast =>
+                {
+                    90
+                }
+                _ => 0,
+            }
         };
-        let requested = match self.settings.frame_rate_limit {
-            0 => cap,
-            hz => hz.min(cap),
+        let requested = match (self.settings.frame_rate_limit, profile_cap) {
+            (0, cap) => cap,
+            (hz, 0) => hz,
+            (hz, cap) => hz.min(cap),
         };
         crate::dock_features::frame_budget(mon.refresh_hz, requested, false)
     }

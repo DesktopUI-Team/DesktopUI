@@ -1060,55 +1060,53 @@ pub(super) fn appearance_tab(
                     true,
                     "Adapt effects to hardware and resource pressure",
                 );
-                msg(ui, p, "On PCs with four or fewer logical processors, adaptive effects simplify shadows, reflections and native dock blur without disabling hover motion. Resource pressure and power-saving reduce the animation frame budget.");
+                msg(ui, p, "Adaptive effects simplify shadows and blur under resource pressure. They cap animation at 30 FPS when enabled during Windows battery saver; the separate battery-saver motion option can pause motion entirely.");
             });
             settings_card(ui, p, "Motion details", |ui| {
-                ui.add_enabled_ui(settings_motion_enabled(next), |ui| {
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.elastic_magnification,
-                        true,
-                        "Soft cursor-following magnification",
-                    );
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.animate_icon_entrance,
-                        true,
-                        "Animate new icons",
-                    );
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.animate_icon_exit,
-                        true,
-                        "Animate departing icons",
-                    );
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.smooth_icon_positions,
-                        true,
-                        "Smooth reordering and overflow scrolling",
-                    );
-                    resettable_switch(ui, p, &mut next.animate_reveal, true, "Animate dock reveal");
-                    resettable_switch(ui, p, &mut next.animate_tooltips, true, "Fade icon labels");
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.indicator_motion,
-                        true,
-                        "Animate running and focused indicators",
-                    );
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.badge_motion,
-                        true,
-                        "Animate new notification badges",
-                    );
-                });
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.elastic_magnification,
+                    true,
+                    "Soft cursor-following magnification",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.animate_icon_entrance,
+                    true,
+                    "Animate new icons",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.animate_icon_exit,
+                    true,
+                    "Animate departing icons",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.smooth_icon_positions,
+                    true,
+                    "Smooth reordering and overflow scrolling",
+                );
+                resettable_switch(ui, p, &mut next.animate_reveal, true, "Animate dock reveal");
+                resettable_switch(ui, p, &mut next.animate_tooltips, true, "Fade icon labels");
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.indicator_motion,
+                    true,
+                    "Animate running and focused indicators",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.badge_motion,
+                    true,
+                    "Animate new notification badges",
+                );
                 setting_heading(ui, p, &mut next.focus_profile, 0, "Focus profile");
                 ui.horizontal_wrapped(|ui| {
                     for (id, label) in [
@@ -1172,35 +1170,24 @@ pub(super) fn appearance_tab(
                     next.animations = choice != 0;
                     next.reduced_motion = choice == 1;
                 }
-                ui.add_enabled_ui(
-                    next.animations && !next.reduced_motion && !next.low_resource_mode,
-                    |ui| {
-                        use crate::settings::AnimationProfile::*;
-                        setting_heading(
-                            ui,
-                            p,
-                            &mut next.animation_profile,
-                            factory_settings().animation_profile,
-                            "Motion profile",
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            for (profile, name) in [
-                                (Fast, "Fast"),
-                                (Smooth, "Smooth"),
-                                (Playful, "Playful"),
-                                (Minimal, "Minimal"),
-                            ] {
-                                settings_chip_value(
-                                    ui,
-                                    p,
-                                    &mut next.animation_profile,
-                                    profile,
-                                    name,
-                                );
-                            }
-                        });
-                    },
+                use crate::settings::AnimationProfile::*;
+                setting_heading(
+                    ui,
+                    p,
+                    &mut next.animation_profile,
+                    factory_settings().animation_profile,
+                    "Motion profile",
                 );
+                ui.horizontal_wrapped(|ui| {
+                    for (profile, name) in [
+                        (Fast, "Fast"),
+                        (Smooth, "Smooth"),
+                        (Playful, "Playful"),
+                        (Minimal, "Minimal"),
+                    ] {
+                        settings_chip_value(ui, p, &mut next.animation_profile, profile, name);
+                    }
+                });
                 resettable_switch(
                     ui,
                     p,
@@ -1239,29 +1226,27 @@ pub(super) fn appearance_tab(
                     factory_settings().quiet_fullscreen,
                     "Quiet notifications during fullscreen",
                 );
-                ui.add_enabled_ui(settings_motion_enabled(next), |ui| {
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.smooth_dock_resize,
-                        factory_settings().smooth_dock_resize,
-                        "Animate dock expansion and contraction",
-                    );
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.smooth_app_focus,
-                        factory_settings().smooth_app_focus,
-                        "Animate application focus changes",
-                    );
-                    resettable_switch(
-                        ui,
-                        p,
-                        &mut next.animated_stacks,
-                        factory_settings().animated_stacks,
-                        "Animate folder stacks",
-                    );
-                });
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.smooth_dock_resize,
+                    factory_settings().smooth_dock_resize,
+                    "Animate dock expansion and contraction",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.smooth_app_focus,
+                    factory_settings().smooth_app_focus,
+                    "Animate application focus changes",
+                );
+                resettable_switch(
+                    ui,
+                    p,
+                    &mut next.animated_stacks,
+                    factory_settings().animated_stacks,
+                    "Animate folder stacks",
+                );
                 CollapsingHeader::new("Advanced performance").show(ui, |ui| {
                     resettable_switch(
                         ui,
@@ -1270,41 +1255,39 @@ pub(super) fn appearance_tab(
                         factory_settings().battery_saver_mode,
                         "Reduce motion in Windows battery saver",
                     );
-                    ui.add_enabled_ui(settings_motion_enabled(next), |ui| {
-                        setting_heading(
-                            ui,
-                            p,
-                            &mut next.animation_speed,
-                            factory_settings().animation_speed,
-                            "Animation speed",
-                        );
-                        ui.add(Slider::new(&mut next.animation_speed, 0.5..=2.0).suffix("×"));
-                        resettable_switch(
-                            ui,
-                            p,
-                            &mut next.launch_bounce,
-                            factory_settings().launch_bounce,
-                            "Launch bounce",
-                        );
-                        resettable_switch(
-                            ui,
-                            p,
-                            &mut next.minimize_feedback,
-                            factory_settings().minimize_feedback,
-                            "Animate minimizing and restoring windows",
-                        );
-                        use crate::settings::WindowMotionStyle;
-                        setting_heading(ui, p, &mut next.window_motion_style,
-                            WindowMotionStyle::Genie, "Window transition style");
-                        ui.horizontal_wrapped(|ui| {
-                            for (style, label) in [(WindowMotionStyle::Genie, "Genie"),
-                                (WindowMotionStyle::Scale, "Scale"), (WindowMotionStyle::Glide, "Glide"),
-                                (WindowMotionStyle::Off, "Windows only")] {
-                                settings_chip_value(ui, p, &mut next.window_motion_style, style, label);
-                            }
-                        });
-                        msg(ui, p, "Genie tapers the real DWM preview; Scale and Glide use a single lightweight preview. Windows only retains native animation. Unavailable previews release the optional native-animation replacement.");
+                    setting_heading(
+                        ui,
+                        p,
+                        &mut next.animation_speed,
+                        factory_settings().animation_speed,
+                        "Animation speed",
+                    );
+                    ui.add(Slider::new(&mut next.animation_speed, 0.5..=2.0).suffix("×"));
+                    resettable_switch(
+                        ui,
+                        p,
+                        &mut next.launch_bounce,
+                        factory_settings().launch_bounce,
+                        "Launch bounce",
+                    );
+                    resettable_switch(
+                        ui,
+                        p,
+                        &mut next.minimize_feedback,
+                        factory_settings().minimize_feedback,
+                        "Animate minimizing and restoring windows",
+                    );
+                    use crate::settings::WindowMotionStyle;
+                    setting_heading(ui, p, &mut next.window_motion_style,
+                        WindowMotionStyle::Genie, "Window transition style");
+                    ui.horizontal_wrapped(|ui| {
+                        for (style, label) in [(WindowMotionStyle::Genie, "Genie"),
+                            (WindowMotionStyle::Scale, "Scale"), (WindowMotionStyle::Glide, "Glide"),
+                            (WindowMotionStyle::Off, "Windows only")] {
+                            settings_chip_value(ui, p, &mut next.window_motion_style, style, label);
+                        }
                     });
+                    msg(ui, p, "Genie tapers the real DWM preview; Scale and Glide use a single lightweight preview. Windows only retains native animation. Unavailable previews release the optional native-animation replacement.");
                     // Always allow disabling the Windows integration, even if
                     // other motion controls are temporarily unavailable.
                     let can_replace = next.replace_native_window_animation

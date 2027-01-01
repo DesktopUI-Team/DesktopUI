@@ -2540,6 +2540,7 @@ impl DockApp {
             if panel.hub && (panel.closing || reveal_progress < 0.96) {
                 commands.clear();
             }
+            let panel_owner = appearance::owned_viewport(&title).unwrap_or(self.hwnd);
             for command in commands {
                 match command {
                     Control::Quick => {
@@ -2596,14 +2597,10 @@ impl DockApp {
                         self.open_page(page);
                     }
                     Control::Wifi(on) => {
-                        if let Some(hwnd) = appearance::owned_viewport(&title) {
-                            self.request_radio_for_window(false, on, hwnd);
-                        }
+                        self.request_radio_for_window(false, on, panel_owner);
                     }
                     Control::Bluetooth(on) => {
-                        if let Some(hwnd) = appearance::owned_viewport(&title) {
-                            self.request_radio_for_window(true, on, hwnd);
-                        }
+                        self.request_radio_for_window(true, on, panel_owner);
                     }
                     Control::DismissPanel if panel.hub => {
                         panel.closing = true;
@@ -2623,9 +2620,9 @@ impl DockApp {
                                 appearance::hide_topbar_popup(hwnd);
                             }
                         }
-                        self.control(command, ctx);
+                        self.control_for_window(command, ctx, panel_owner);
                     }
-                    cmd => self.control(cmd, ctx),
+                    cmd => self.control_for_window(cmd, ctx, panel_owner),
                 }
             }
         }

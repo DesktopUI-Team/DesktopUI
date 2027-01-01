@@ -1168,8 +1168,8 @@ const INDEX: &[Entry] = &[
     Entry {
         tab: SettingsTab::Appearance,
         route: "Animations & Performance",
-        label: "Limit effects to 30 FPS on battery saver or low-resource mode",
-        anchor: "Limit effects to 30 FPS on battery saver or low-resource mode",
+        label: "Reduce motion in Windows battery saver",
+        anchor: "Reduce motion in Windows battery saver",
     },
     Entry {
         tab: SettingsTab::Appearance,

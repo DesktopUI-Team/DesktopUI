@@ -6286,7 +6286,7 @@ fn network_header(ui: &mut Ui, p: Palette, h: RadioHeader<'_>, out: &mut Vec<Com
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
     hub_card(ui, r, p);
     let on = h.state == Some(true);
-    let enabled = h.state.is_some() && !h.busy && ui.is_enabled();
+    let enabled = h.state.is_some() && ui.is_enabled();
     let c = pos2(r.left() + 24.0, r.center().y);
     ui.painter().rect_filled(
         Rect::from_center_size(c, vec2(32.0, 32.0)),
@@ -6787,14 +6787,44 @@ fn bluetooth_row(
             (false, false) => "Available",
         };
         let Some(RowRects { action, .. }) =
-            radio_list_row(ui, p, Icon::Bluetooth, &d.name, detail, d.connected, 82.0)
+            radio_list_row(ui, p, Icon::Bluetooth, &d.name, detail, d.connected, 140.0)
         else {
             return;
         };
         if d.paired {
+            let gap = 4.0;
+            let button_width = (action.width() - gap) / 2.0;
+            let connect = Rect::from_min_size(action.min, vec2(button_width, action.height()));
+            let remove = Rect::from_min_size(
+                pos2(action.left() + button_width + gap, action.top()),
+                vec2(button_width, action.height()),
+            );
+            let (connection_label, connection_tip) = if d.connected {
+                (
+                    "Manage",
+                    format!("Manage {} in Windows Bluetooth settings", d.name),
+                )
+            } else {
+                (
+                    "Connect",
+                    format!("Connect {} in Windows Bluetooth settings", d.name),
+                )
+            };
             if hub_button(
                 ui,
-                action,
+                connect,
+                p,
+                "bt-connect",
+                connection_label,
+                &connection_tip,
+                true,
+                None,
+            ) {
+                out.push(Command::Uri(uri::BLUETOOTH));
+            }
+            if hub_button(
+                ui,
+                remove,
                 p,
                 "bt-remove",
                 "Remove",
@@ -10602,6 +10632,7 @@ mod panel_regressions {
                 (Some(false), false),
                 (None, false),
                 (Some(true), true),
+                (Some(false), true),
             ] {
                 for (target, expected) in [
                     (pos2(27.0, 27.0), 0),
@@ -10678,7 +10709,7 @@ mod panel_regressions {
                                 matches!(commands.as_slice(), [Command::WifiScan])
                             });
                         }
-                        2 if !busy && state.is_some() => {
+                        2 if state.is_some() => {
                             let requested = !state.unwrap();
                             assert!(if bluetooth {
                                 matches!(commands.as_slice(), [Command::Bluetooth(on)] if *on == requested)
@@ -10691,6 +10722,54 @@ mod panel_regressions {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paired_bluetooth_connect_opens_windows_settings() {
+        let ctx = Context::default();
+        let mut commands = Vec::new();
+        let mut input = PanelInput::default();
+        let device = bt_fixture().devices[0].clone();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(400.0, 100.0));
+        let target = pos2(301.0, 38.0);
+        let click = |pressed| Event::PointerButton {
+            pos: target,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [
+            vec![],
+            vec![Event::PointerMoved(target), click(true)],
+            vec![click(false)],
+        ] {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(rect.expand(10.0)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(Frame::none())
+                        .show(ctx, |ui| {
+                            let mut child = sub_ui(ui, rect);
+                            bluetooth_row(
+                                &mut child,
+                                quick_palette(false),
+                                &device,
+                                false,
+                                &mut input,
+                                &mut commands,
+                            );
+                        });
+                },
+            );
+        }
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::Uri(target)] if *target == uri::BLUETOOTH
+        ));
     }
 
     #[test]
