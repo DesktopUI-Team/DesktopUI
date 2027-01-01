@@ -10,15 +10,19 @@ const NAME_TOKENS: u8 = 2;
 const PATH_TOKENS: u8 = 3;
 
 /// Lowercase and collapse runs of whitespace so "Budget   2026" matches "budget 2026".
-fn normalize(query: &str) -> String {
-    query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+fn normalize(text: &str) -> String {
+    let lower = text.to_lowercase();
+    // Avoid allocating per word when scanning names with ordinary spacing.
+    if lower.trim().len() == lower.len()
+        && !lower.contains("  ")
+        && !lower.contains(|c: char| c != ' ' && c.is_whitespace())
+    {
+        return lower;
+    }
+    lower.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Rank an already-lowercased name against a normalized, non-empty query.
+/// Rank a normalized name against a normalized, non-empty query.
 fn name_score(name: &str, query: &str, tokens: &[&str]) -> Option<u8> {
     if name == query {
         Some(EXACT)
@@ -47,7 +51,7 @@ pub fn ranked_matches(entries: &[FileEntry], query: &str, limit: usize) -> Vec<F
     let tokens: Vec<&str> = query.split(' ').collect();
     let mut matches: Vec<Candidate> = Vec::new();
     for entry in entries {
-        let name = entry.name.to_lowercase();
+        let name = normalize(&entry.name);
         let score = match name_score(&name, &query, &tokens) {
             Some(s) => s,
             None => {
@@ -78,7 +82,7 @@ pub fn app_rank(name: &str, query: &str) -> Option<u8> {
         return Some(EXACT);
     }
     let tokens: Vec<&str> = q.split(' ').collect();
-    name_score(&name.to_lowercase(), &q, &tokens)
+    name_score(&normalize(name), &q, &tokens)
 }
 
 #[cfg(test)]
@@ -121,6 +125,21 @@ mod tests {
     fn repeated_whitespace_in_query_is_ignored() {
         let entries = [file("Budget 2026.xlsx", "C:/Budget 2026.xlsx")];
         assert_eq!(ranked_matches(&entries, "  budget    2026 ", 10).len(), 1);
+    }
+    #[test]
+    fn exact_filename_with_repeated_spaces_beats_prefix_at_limit() {
+        let entries = [
+            file("Budget 2026 notes", "C:/Budget 2026 notes"),
+            file("Budget  2026", "C:/Budget  2026"),
+        ];
+        let result = ranked_matches(&entries, "Budget  2026", 1);
+        assert_eq!(names(&result), vec!["Budget  2026"]);
+    }
+    #[test]
+    fn app_names_use_the_same_whitespace_rules_as_queries() {
+        assert_eq!(app_rank(" Budget\t2026 ", "budget 2026"), Some(EXACT));
+        assert_eq!(app_rank("Budget  2026", "budget 2026"), Some(EXACT));
+        assert_eq!(app_rank("Budget  2026 notes", "budget 2026"), Some(PREFIX));
     }
     #[test]
     fn path_only_matches_are_found_last() {
