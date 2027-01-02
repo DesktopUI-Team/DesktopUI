@@ -46,12 +46,18 @@ const DEFAULT_CAPACITY: usize = 512;
 #[derive(Clone, Debug)]
 pub enum Event {
     Windows(Arc<Snapshot>),
+    WindowMotion(WindowTransition),
     Power(PowerState),
     Audio(AudioState),
     Net(NetState),
     WifiList(WifiList),
     BluetoothList(BluetoothList),
     Launcher(Vec<LauncherEntry>),
+    LauncherProgress(Vec<LauncherEntry>),
+    LaunchFailed {
+        key: String,
+        queued: std::time::Instant,
+    },
     FileSearch(FileSearchResult),
     AudioOutputs(Vec<AudioOutput>),
     Radios(crate::platform::radios::RadioSnapshot),
@@ -67,6 +73,7 @@ pub enum Event {
     },
     BatteryHealth(Option<u8>),
     ClickAway,
+    HubClickAway(isize),
     Shortcut(crate::shortcuts::ShortcutAction),
     WindowsKeyError(String),
     UpdateStatus(crate::update_state::Status),
@@ -99,14 +106,18 @@ pub enum EventKind {
     WindowsKeyError,
     UpdateStatus,
     TaskbarConflicts,
+    LauncherProgress,
+    LaunchFailed,
+    HubClickAway,
+    WindowMotion,
 }
 
 // Kinds are bit positions in a u32 mask and indexes into the cache.
-const _: () = assert!(EventKind::TaskbarConflicts as usize + 1 == EventKind::COUNT);
+const _: () = assert!(EventKind::WindowMotion as usize + 1 == EventKind::COUNT);
 const _: () = assert!(EventKind::COUNT <= 32);
 
 impl EventKind {
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 24;
 
     const fn bit(self) -> u32 {
         1 << (self as u8)
@@ -141,12 +152,15 @@ impl Event {
     pub fn kind(&self) -> EventKind {
         match self {
             Event::Windows(_) => EventKind::Windows,
+            Event::WindowMotion(_) => EventKind::WindowMotion,
             Event::Power(_) => EventKind::Power,
             Event::Audio(_) => EventKind::Audio,
             Event::Net(_) => EventKind::Net,
             Event::WifiList(_) => EventKind::WifiList,
             Event::BluetoothList(_) => EventKind::BluetoothList,
             Event::Launcher(_) => EventKind::Launcher,
+            Event::LauncherProgress(_) => EventKind::LauncherProgress,
+            Event::LaunchFailed { .. } => EventKind::LaunchFailed,
             Event::FileSearch(_) => EventKind::FileSearch,
             Event::AudioOutputs(_) => EventKind::AudioOutputs,
             Event::Radios(_) => EventKind::Radios,
@@ -156,6 +170,7 @@ impl Event {
             Event::Icon { .. } => EventKind::Icon,
             Event::BatteryHealth(_) => EventKind::BatteryHealth,
             Event::ClickAway => EventKind::ClickAway,
+            Event::HubClickAway(_) => EventKind::HubClickAway,
             Event::Shortcut(_) => EventKind::Shortcut,
             Event::WindowsKeyError(_) => EventKind::WindowsKeyError,
             Event::UpdateStatus(_) => EventKind::UpdateStatus,

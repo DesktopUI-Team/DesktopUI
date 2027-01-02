@@ -204,7 +204,7 @@ fn walk_cancellable(
             tick = tick.wrapping_add(1);
             if cancelled()
                 || entries.len() >= limits.files
-                || (tick % CLOCK_EVERY == 0 && start.elapsed() > limits.time)
+                || (tick.is_multiple_of(CLOCK_EVERY) && start.elapsed() > limits.time)
             {
                 limited = true;
                 break 'scan;
@@ -233,7 +233,7 @@ fn walk_cancellable(
                 path,
                 folder: is_folder,
             });
-            if tick % CLOCK_EVERY == 0
+            if tick.is_multiple_of(CLOCK_EVERY)
                 && last_progress.elapsed() >= Duration::from_millis(250)
                 && !cancelled()
             {

@@ -28,10 +28,15 @@ pub(crate) enum DesktopPage {
     Home,
     Personalization,
     DockIcons,
+    IconAppearance,
+    Layouts,
+    AppRules,
+    Displays,
     Topbar,
     Motion,
     Contents,
     Launcher,
+    Widgets,
     Display,
 }
 
@@ -43,6 +48,18 @@ pub(crate) enum InfoPage {
     Second,
     Fourth,
     Fifth,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SafetyPage {
+    #[default]
+    Home,
+    Permissions,
+    Accessibility,
+    Recovery,
+    Preferences,
+    Privacy,
+    Diagnostics,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +111,7 @@ const TABS: &[TabDefinition; 7] = &[
     TabDefinition {
         tab: SettingsTab::System,
         label: "General",
-        description: "Broad system-wide preferences",
+        description: "Startup, Windows integration, notifications and keyboard shortcuts.",
         id: "general-subpage",
     },
     TabDefinition {
@@ -111,7 +128,7 @@ const TABS: &[TabDefinition; 7] = &[
     },
     TabDefinition {
         tab: SettingsTab::Updates,
-        label: "App Updates",
+        label: "Software Updates",
         description: "Keep DesktopUI up to date.",
         id: "updates-subpage",
     },
@@ -172,20 +189,34 @@ impl SettingsTab {
 // Edit the label (second argument), icon, or keywords. Moving rows changes order.
 // The same entries power the menu, page heading, search and contextual links.
 pub(crate) const GENERAL: &[Section<GeneralPage>] = &[
-    Section::new(GeneralPage::Startup, "Startup & Maintenance", NavIcon::Refresh, "startup maintenance diagnostics backup export import welcome launch sign in logging protection security integrity recovery layout lock snapshots backups").with_detail("Control how DesktopUI starts and keep your setup running smoothly."),
-    Section::new(GeneralPage::Taskbar, "Taskbar Integration", NavIcon::Sliders, "taskbar integration floating replacement restore prevent native taskbar edge reveal").with_detail("Choose how DesktopUI works with the Windows taskbar."),
+    Section::new(GeneralPage::Startup, "Startup & Session", NavIcon::Refresh, "startup maintenance diagnostics backup export import welcome launch sign in logging protection security integrity recovery layout lock snapshots backups").with_detail("Manage sign-in startup, the welcome screen and session actions."),
+    Section::new(GeneralPage::Taskbar, "Windows Taskbar Integration", NavIcon::Sliders, "taskbar integration floating replacement restore prevent native taskbar edge reveal").with_detail("Choose how DesktopUI works with the Windows taskbar."),
     Section::new(GeneralPage::Shortcuts, "Keyboard Shortcuts", NavIcon::Sliders, "shortcuts hotkeys keyboard play pause next previous track media key").with_detail("Customize the keys that control your launcher and media."),
     Section::new(GeneralPage::Notifications, "Notifications", NavIcon::Gear, "notifications notification badges quiet attention wiggle flash update alerts do not disturb history").with_detail("Manage attention alerts, badges and notification privacy."),
 ];
 
 pub(crate) const DESKTOP: &[Section<DesktopPage>] = &[
-    Section::new(DesktopPage::Personalization, "Appearance", NavIcon::Sun, "appearance theme dark light adaptive glass opacity classic settings layout appearance preview live dock preview glass optical depth highlights dynamic transparency accent presets directional light dock separators custom separators").with_detail("Choose a theme, dock style and visual effects."),
-    Section::new(DesktopPage::DockIcons, "Dock & Icons", NavIcon::Sliders, "dock icons icon size shape magnification radius resize drag to remove focus indicator spacing height custom icon color tint indicator tooltip size opacity scroll cycle middle click shift click icon shadows magnification falloff").with_detail("Fine-tune the shape, size and spacing of your dock."),
-    Section::new(DesktopPage::Topbar, "Topbar", NavIcon::Sliders, "topbar top bar menu bar battery percentage clock visibility").with_detail("Customize TopBar controls, visibility and clock."),
-    Section::new(DesktopPage::Motion, "Animations & Performance", NavIcon::Refresh, "motion animation performance low-resource preview rendering battery saver reduced motion gaming hover delay elastic magnification reveal entrance exit reorder focus profile gaming adaptive refresh fps frame rate ceiling indicator fade badge animation").with_detail("Balance smooth movement with system resource usage."),
-    Section::new(DesktopPage::Contents, "Dock Items", NavIcon::Gear, "contents jump list recent destinations show desktop fan folders recycle clock media widgets running indicators separators application rules file drop tray virtual desktops temporary pins undo unpin frequent apps minimize other apps separator aliases backup saved window placement restore group startup shortcut workspace menu downloads stack stack sort columns folder copy minimized tiles running order").with_detail("Choose the apps, shortcuts and status indicators on your dock."),
+    Section::new(DesktopPage::Personalization, "Appearance", NavIcon::Sun, "appearance theme dark light adaptive glass opacity classic settings layout appearance preview live dock preview glass optical depth highlights dynamic transparency accent directional light").with_detail("Choose a dock style, size preset, theme and material."),
+    Section::new(DesktopPage::DockIcons, "Dock & Icons", NavIcon::Sliders, "dock icons icon size shape magnification radius resize drag to remove focus indicator spacing height settings shortcut window counts studio").with_detail("Customize the dock contents, icon proportions, spacing and running indicators."),
+    Section::new(DesktopPage::IconAppearance, "Icon Appearance & Labels", NavIcon::Sun, "colors tint indicators labels gestures shadows magnification falloff custom app icons tooltip opacity scroll cycle middle click shift click").with_detail("Customize icon colors, labels, gestures and individual icons."),
+    Section::new(DesktopPage::Layouts, "Layout Presets & Separators", NavIcon::Sliders, "desktop layout presets appearance presets dock separators custom separators").with_detail("Save and apply layouts, appearance presets and dock separators."),
+    Section::new(DesktopPage::AppRules, "Application Rules & Status", NavIcon::Gear, "application rules exclusions virtual desktops tray indicators status clock media widgets").with_detail("Manage per-app behavior, virtual desktops and status items."),
+    Section::new(DesktopPage::Displays, "Connected Displays", NavIcon::Sliders, "connected displays multiple monitors multi monitor dpi resolution refresh rate identify displays").with_detail("Manage additional monitors and their individual dock configurations."),
+    Section::new(DesktopPage::Topbar, "TopBar", NavIcon::Sliders, "topbar top bar menu bar battery percentage clock visibility notch activity hub notch size notch animation motion notch colors control center colors background accent tiles opacity transparency blur frosted acrylic glide spring gentle crisp media artwork artist charging timer volume activity idle content control center layout reorder tiles visibility").with_detail("Customize notch content, Control Center tile layout, colors, transparency, blur and motion."),
+    Section::new(DesktopPage::Motion, "Animations & Performance", NavIcon::Refresh, "motion animation performance genie scale glide native Windows minimize restore replace low-resource preview rendering battery saver reduced motion gaming hover delay elastic magnification reveal entrance exit reorder focus profile gaming adaptive refresh fps frame rate ceiling indicator fade badge animation").with_detail("Balance smooth movement with system resource usage."),
+    Section::new(DesktopPage::Contents, "Dock Items & Folders", NavIcon::Gear, "contents jump list recent destinations show desktop fan folders recycle file drop virtual desktops temporary pins undo unpin frequent apps minimize other apps separator aliases backup saved window placement restore group application overview spring loaded folder startup shortcut workspace menu downloads stack stack sort columns folder copy minimized tiles running order").with_detail("Manage pinned apps, folder stacks and window actions."),
     Section::new(DesktopPage::Launcher, "App Launcher", NavIcon::Chevron, "launcher calculator documents quick commands search filter recent limit aliases windows settings search frequent apps recent first application sources hide from launcher").with_detail("Customize search, recent documents and quick actions."),
-    Section::new(DesktopPage::Display, "Position & Display", NavIcon::Sliders, "display position auto-hide fullscreen reserve dock visibility monitor screen edge multi monitor multiple displays cursor display reveal sensitivity foreground hide second third identify displays refresh displays monitor name resolution scaling dpi refresh rate hz margin independent appearance opacity icon size").with_detail("Manage dock placement, visibility and screen space."),
+    Section::new(DesktopPage::Widgets, "Widgets", NavIcon::Gear, "calendar clock battery media resources windows widgets").with_detail("Manage TopBar widgets and view live system resource readings."),
+    Section::new(DesktopPage::Display, "Dock Position & Visibility", NavIcon::Sliders, "display position auto-hide fullscreen reserve dock visibility monitor screen edge cursor display reveal sensitivity foreground hide margin").with_detail("Manage dock placement, visibility and screen space."),
+];
+
+pub(crate) const SAFETY: &[Section<SafetyPage>] = &[
+    Section::new(SafetyPage::Permissions, "Windows Permissions", NavIcon::Sliders, "system permissions integration notification access system modification warnings").with_detail("Review Windows access and protected system actions."),
+    Section::new(SafetyPage::Accessibility, "Accessibility", NavIcon::Sun, "high contrast reduced motion windows animation presentation mode").with_detail("Adjust contrast, motion and presentation behavior."),
+    Section::new(SafetyPage::Privacy, "Privacy & Activity", NavIcon::Gear, "local activity search privacy filename privacy policy terms").with_detail("Manage local search data and review privacy policies."),
+    Section::new(SafetyPage::Recovery, "Protection & Recovery", NavIcon::Refresh, "emergency restore taskbar responsiveness rollback standalone update recovery").with_detail("Restore Windows and recover from integration or update problems."),
+    Section::new(SafetyPage::Preferences, "Backups & Preference History", NavIcon::Gear, "configuration backups export import reset individual categories recently changed settings undo").with_detail("Back up, restore, reset or undo preference changes."),
+    Section::new(SafetyPage::Diagnostics, "Diagnostics & Maintenance", NavIcon::Sliders, "worker health cache repair compatibility known issues performance dashboard diagnostic logging application exclusions export diagnostics support").with_detail("Inspect system health, troubleshoot and maintain DesktopUI."),
 ];
 
 pub(crate) const UPDATES: &[Section<InfoPage>] = &[
@@ -198,7 +229,7 @@ pub(crate) const UPDATES: &[Section<InfoPage>] = &[
     .with_detail("See your installed version and check for a newer release."),
     Section::new(
         InfoPage::Second,
-        "Manage update preferences",
+        "Update Preferences",
         NavIcon::Sliders,
         "automatic updates update preferences beta preview channel",
     )
@@ -215,14 +246,14 @@ pub(crate) const UPDATES: &[Section<InfoPage>] = &[
 pub(crate) const ABOUT: &[Section<InfoPage>] = &[
     Section::new(
         InfoPage::First,
-        "View application details",
+        "Application Details",
         NavIcon::Gear,
         "application information version build credits source code",
     )
     .with_detail("View your installed version and build information."),
     Section::new(
         InfoPage::Second,
-        "System information",
+        "System Information",
         NavIcon::Sliders,
         "device system information processor graphics memory windows",
     )
@@ -320,7 +351,8 @@ pub(crate) fn result_label(tab: SettingsTab, query: &str) -> &'static str {
         SettingsTab::Appearance => find(DESKTOP, query).map(|page| label(DESKTOP, page)),
         SettingsTab::Updates => find(UPDATES, query).map(|page| label(UPDATES, page)),
         SettingsTab::About => find(ABOUT, query).map(|page| label(ABOUT, page)),
-        SettingsTab::ControlCenter | SettingsTab::Privacy | SettingsTab::Issues => None,
+        SettingsTab::Privacy => find(SAFETY, query).map(|page| label(SAFETY, page)),
+        SettingsTab::ControlCenter | SettingsTab::Issues => None,
     }
     .unwrap_or_else(|| tab.label())
 }
@@ -338,7 +370,7 @@ pub(crate) fn matches(tab: SettingsTab, query: &str) -> bool {
         SettingsTab::Appearance => find(DESKTOP, query).is_some(),
         SettingsTab::Updates => find(UPDATES, query).is_some(),
         SettingsTab::About => find(ABOUT, query).is_some(),
-        SettingsTab::Privacy => "permissions privacy safety recovery emergency restore backups import export diagnostics performance setup support rollback".contains(&q),
+        SettingsTab::Privacy => find(SAFETY, query).is_some(),
         SettingsTab::Issues => "issues github bug reports problems reproduction suggestions feature requests support".contains(&q),
         SettingsTab::ControlCenter => "control center wifi bluetooth airplane night light display brightness sound volume media acrylic".contains(&q),
     }
@@ -373,6 +405,7 @@ mod tests {
         verify(DESKTOP);
         verify(UPDATES);
         verify(ABOUT);
+        verify(SAFETY);
         for page in [
             GeneralPage::Taskbar,
             GeneralPage::Notifications,
@@ -384,6 +417,11 @@ mod tests {
         for page in [
             DesktopPage::Personalization,
             DesktopPage::DockIcons,
+            DesktopPage::IconAppearance,
+            DesktopPage::Layouts,
+            DesktopPage::AppRules,
+            DesktopPage::Displays,
+            DesktopPage::Widgets,
             DesktopPage::Topbar,
             DesktopPage::Motion,
             DesktopPage::Contents,

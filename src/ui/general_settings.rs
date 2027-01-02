@@ -106,7 +106,11 @@ pub(super) fn system_tab(
                     Some(Icon::Gear),
                 );
                 if ui.button("Manage notification permission").clicked() {
-                    open_settings_link(ui.ctx(), SettingsTab::Privacy, ());
+                    open_settings_link(
+                        ui.ctx(),
+                        SettingsTab::Privacy,
+                        catalog::SafetyPage::Permissions,
+                    );
                 }
                 ui.separator();
                 resettable_switch(
@@ -189,18 +193,18 @@ pub(super) fn system_tab(
                     p,
                     &mut next.show_welcome,
                     factory_settings().show_welcome,
-                    "Show welcome screen on manual launch",
-                    "The welcome screen never delays automatic sign-in startup.",
+                    "Show setup wizard on next manual launch",
+                    "Setup is optional and never delays automatic sign-in startup.",
                     Some(Icon::Window),
                 );
-                if ui.button("Show welcome screen  ›").clicked() {
+                if ui.button("Open setup wizard  ›").clicked() {
                     out.push(Command::ShowWelcome);
                 }
             });
-            settings_card(ui, p, "Privacy & Safety", |ui| {
+            settings_card(ui, p, "Maintenance and recovery", |ui| {
                 msg(ui, p, "Backups, recovery, diagnostic logging and permissions are now managed together.");
                 if ui.button("Open Privacy & Safety").clicked() {
-                    open_settings_link(ui.ctx(), SettingsTab::Privacy, ());
+                    open_settings_link(ui.ctx(), SettingsTab::Privacy, catalog::SafetyPage::Home);
                 }
                 if ui.button("Reset General preferences").clicked() {
                     reset_general(next);

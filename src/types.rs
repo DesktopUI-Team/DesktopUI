@@ -40,6 +40,10 @@ pub struct AppWindow {
 }
 
 impl AppWindow {
+    pub fn matches_app(&self, path: &Path) -> bool {
+        matches_app_path(path, &self.exe, self.app_id.as_deref())
+    }
+
     pub fn same_native_window(&self, other: &Self) -> bool {
         self.hwnd == other.hwnd
             && self.owner_pid == other.owner_pid
@@ -51,6 +55,53 @@ impl AppWindow {
 // WINDOW SNAPSHOT
 // ============================================================
 
+/// A previously observed GUI process whose original process handle is still
+/// alive, but which currently has no enumerated application window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundApp {
+    pub exe: PathBuf,
+    pub app_id: Option<String>,
+    pub monitor_handle: isize,
+}
+
+impl BackgroundApp {
+    pub fn matches(&self, path: &Path) -> bool {
+        matches_app_path(path, &self.exe, self.app_id.as_deref())
+    }
+}
+
+/// Match an executable or its exact registered application identity, never a
+/// window title or a similar-looking executable name.
+pub fn matches_app_path(path: &Path, exe: &Path, app_id: Option<&str>) -> bool {
+    let key = key_of(path);
+    key == key_of(exe)
+        || app_id.is_some_and(|id| {
+            key == format!("shell:appsfolder\\{}", id.to_lowercase()) || key == id.to_lowercase()
+        })
+}
+
+/// Identity of one observed native window, including its original owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WindowIdentity(pub isize, pub u32, pub u32);
+
+impl From<&AppWindow> for WindowIdentity {
+    fn from(window: &AppWindow) -> Self {
+        Self(window.hwnd, window.owner_pid, window.owner_thread)
+    }
+}
+
+/// Optional visual feedback for a confirmed minimize/restore edge. Physical
+/// bounds are metadata only; optional window thumbnails are composed by DWM,
+/// not read back into DesktopUI application memory.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowTransition {
+    pub identity: WindowIdentity,
+    pub monitor: isize,
+    pub minimized: bool,
+    pub bounds: [i32; 4],
+    pub observed_at: std::time::Instant,
+}
+
 /// Current collection of detected application windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -59,6 +110,8 @@ pub struct Snapshot {
 
     /// Currently foreground window handle.
     pub foreground: isize,
+
+    pub background_apps: Vec<BackgroundApp>,
 }
 
 // ============================================================
@@ -279,6 +332,30 @@ pub fn display_name(path: &Path) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn exact_application_identity_only() {
+        let exe = Path::new(r"C:\Apps\Player.exe");
+        assert!(matches_app_path(
+            Path::new(r"c:\apps\player.exe"),
+            exe,
+            None
+        ));
+        assert!(matches_app_path(
+            Path::new(r"shell:AppsFolder\Vendor.Player!App"),
+            exe,
+            Some("vendor.player!app")
+        ));
+        assert!(!matches_app_path(
+            Path::new(r"C:\Other\Player.exe"),
+            exe,
+            None
+        ));
+        assert!(!matches_app_path(
+            Path::new(r"shell:AppsFolder\Vendor.Player!Other"),
+            exe,
+            Some("vendor.player!app")
+        ));
+    }
+    #[test]
     fn unknown_is_not_absence_or_charging() {
         let p = PowerState::from_win32(255, 255, 255, 0, u32::MAX);
         assert_eq!(p.battery_present, None);
@@ -337,4 +414,21 @@ mod window_identity_tests {
         replacement.owner_thread = 4;
         assert!(!window.same_native_window(&replacement));
     }
+}
+#[cfg(test)]
+#[test]
+fn transition_metadata_does_not_change_window_snapshot_identity() {
+    let old = Snapshot::default();
+    let mut observed = old.clone();
+    let edge = crate::bus::Event::WindowMotion(WindowTransition {
+        identity: WindowIdentity(1, 2, 3),
+        monitor: 7,
+        minimized: true,
+        bounds: [0, 0, 300, 200],
+        observed_at: std::time::Instant::now(),
+    });
+    assert!(!edge.is_sticky());
+    assert_eq!(old, observed);
+    observed.foreground = 1;
+    assert_ne!(old, observed);
 }
