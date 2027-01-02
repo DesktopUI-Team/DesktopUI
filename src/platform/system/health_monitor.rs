@@ -33,38 +33,92 @@ pub(crate) fn missed() -> u64 {
 pub(crate) fn allow_exit(allowed: bool) {
     EXIT_ALLOWED.store(allowed, Ordering::Release);
 }
-pub(crate) fn start(ctx: eframe::egui::Context) {
+pub(crate) fn start(ctx: eframe::egui::Context, hwnd: isize) {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     std::thread::spawn(move || {
-        let interval = crate::performance::CHECK_INTERVAL;
-        let mut previous = COMPLETE.load(Ordering::Relaxed);
+        // A sleeping renderer is healthy until a requested repaint fails.
+        // Only one wake is requested in each sample, never a render loop.
+        let interval = Duration::from_secs(15);
+        let mut previous = COMPLETE.load(Ordering::Acquire);
         let mut missed = 0u64;
+        let mut probe = false;
+        let mut announced_armed = false;
         loop {
+            let modal = MODAL.load(Ordering::Acquire) > 0;
+            let armed = EXIT_ALLOWED.load(Ordering::Acquire) && !modal;
+            if armed || announced_armed {
+                let sent = super::taskbar::heartbeat(armed, hwnd, COMPLETE.load(Ordering::Acquire));
+                // Retry disarming if the bounded pipe queue was full.
+                // Remember an attempted arm even if this particular pulse fails.
+                if armed || sent {
+                    announced_armed = armed;
+                }
+            }
             let before = Instant::now();
+            let wall = std::time::SystemTime::now();
             std::thread::sleep(interval);
             let current = COMPLETE.load(Ordering::Acquire);
-            // Long scheduling gaps (such as sleep) are not evidence of a freeze.
-            if MODAL.load(Ordering::Acquire) > 0
-                || before.elapsed() > interval + Duration::from_secs(30)
+            let delayed = before.elapsed() > interval + Duration::from_secs(10)
+                || std::time::SystemTime::now()
+                    .duration_since(wall)
+                    .map_or(true, |gap| gap > interval + Duration::from_secs(10));
+            let visible = unsafe {
+                use windows::Win32::{
+                    Foundation::HWND,
+                    UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
+                };
+                let window = HWND(hwnd as *mut _);
+                IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
+            };
+            if !visible
+                || modal
+                || MODAL.load(Ordering::Acquire) > 0
+                || delayed
                 || current != previous
             {
                 missed = 0;
-            } else {
+                probe = false;
+            } else if probe {
                 missed = missed.saturating_add(1);
             }
+            let idle = current == previous;
             previous = current;
             MISSED.store(missed, Ordering::Release);
-            if missed >= 1 {
+            if visible
+                && !modal
+                && MODAL.load(Ordering::Acquire) == 0
+                && !delayed
+                && idle
+                && current == COMPLETE.load(Ordering::Acquire)
+            {
+                ctx.request_repaint();
+                probe = true;
+            }
+            if missed >= 2 {
                 RECOVER.store(true, Ordering::Release);
                 ctx.request_repaint();
             }
-            // Optional exit is limited to DesktopUI itself. The native taskbar
-            // journal and existing out-of-process watcher own restoration.
-            // Never terminate Explorer, another application or a worker thread.
-            if missed >= 2 && EXIT_ALLOWED.load(Ordering::Acquire) {
-                tracing::warn!("DesktopUI UI did not complete a frame for two health samples; exiting for recovery");
+            // The separate watcher corroborates a true native freeze. For an
+            // egui-only stall, the existing self-exit is also opt-in, and is
+            // prohibited until an independent recovery watcher accepts a pulse.
+            if missed >= 4
+                && EXIT_ALLOWED.load(Ordering::Acquire)
+                && MODAL.load(Ordering::Acquire) == 0
+                && current == COMPLETE.load(Ordering::Acquire)
+                && super::taskbar::probe_failed(
+                    windows::Win32::Foundation::HWND(hwnd as *mut _),
+                    std::process::id(),
+                )
+                && EXIT_ALLOWED.load(Ordering::Acquire)
+                && MODAL.load(Ordering::Acquire) == 0
+                && current == COMPLETE.load(Ordering::Acquire)
+                && super::taskbar::heartbeat(true, hwnd, current)
+            {
+                tracing::warn!(
+                    "DesktopUI failed four requested repaint probes; exiting for recovery"
+                );
                 std::process::exit(70);
             }
         }

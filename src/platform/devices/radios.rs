@@ -120,7 +120,10 @@ fn set(
 pub fn spawn(bus: Sender<Event>) -> mpsc::SyncSender<RadioCmd> {
     let (tx, rx) = mpsc::sync_channel::<RadioCmd>(16);
     std::thread::spawn(move || {
-        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+        if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
+            let message = format!("Windows radio controls could not initialize: {error}");
+            tracing::warn!("{message}");
+            let _ = bus.send(Event::Notice(message));
             return;
         }
         let mut prev = None;

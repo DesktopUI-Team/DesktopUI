@@ -47,6 +47,8 @@ pub mod media;
 pub mod menu;
 #[path = "desktop/monitors.rs"]
 pub mod monitors;
+#[path = "desktop/motion_policy.rs"]
+pub(crate) mod motion_policy;
 #[path = "devices/native_quick.rs"]
 pub mod native_quick;
 #[path = "devices/net.rs"]
@@ -67,6 +69,8 @@ pub mod shell;
 pub(crate) mod shell_worker;
 #[path = "desktop/taskbar.rs"]
 pub mod taskbar;
+#[path = "desktop/taskbar_pins.rs"]
+pub(crate) mod taskbar_pins;
 #[path = "desktop/taskbar_visibility.rs"]
 pub mod taskbar_visibility;
 #[path = "desktop/theme.rs"]

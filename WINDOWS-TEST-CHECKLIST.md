@@ -1,3 +1,9 @@
+## Activity Hub and real Windows Control Center
+
+- [ ] Follow `docs/activity-hub-validation.md` in order in native and compatibility renderer modes. Verify hover, click, Esc, focus, click-through, charging, media, and Windows Settings fallbacks.
+- [ ] Check the dock with multiple windows, background app exit, slow launches, minimized thumbnails, save prompts, and external app termination after the Hub changes.
+- [ ] Compare idle and active CPU/GPU, memory and handles at 100–300% scaling with multiple monitors and fullscreen applications. Record results and actual hardware; do not declare Windows 10 support or publish from an untested build.
+
 ## Adaptive rendering and dock workflows
 
 - [ ] In Motion & Performance (Animations & Performance), test Match display refresh rate and the manual cap with 24/60/120/144/165/240 Hz modes. Compare actual frame times and the detected display mode; change the refresh rate while DesktopUI is running. Try 60 + 144 Hz monitors, disconnect one, and confirm the shared scheduled ceiling updates to the slowest active display, with a conservative 30 FPS fallback when unavailable. Test VSync with variable refresh rate.
@@ -312,3 +318,7 @@ Save your previous Windows taskbar auto-hide preference before testing.
 - [ ] Upgrade with an enabled startup task, then with a disabled/deleted task; verify there is no duplicate task and the disabled preference is respected.
 - [ ] Verify manual first upgrade and subsequent DesktopUI automatic update use the correct repository and new installer filename.
 - [ ] Uninstall after upgrade with Keep preferences selected and confirm the Windows taskbar is restored.
+## Dock lifecycle & Activity Hub
+- [ ] Follow steps 1–9 in `docs/dock-lifecycle-validation.md` on Windows 11.
+- [ ] Run `scripts/Test-DesktopUIResources.ps1` against the actual main dock process; record actual private bytes, handle and thread growth.
+- [ ] Verify external process exit, windowless tray app recovery, registered app pin matching, transparent TopBar media hover, and native/compatibility renderer behavior.
