@@ -3170,7 +3170,7 @@ impl DockApp {
     }
     fn dock_pad(&self) -> f32 {
         if self.settings.dock_style == DockStyle::Modern {
-            8.0
+            12.0
         } else {
             PAD
         }
@@ -3257,14 +3257,17 @@ impl DockApp {
     }
 
     fn dock_lightweight_effects(&self) -> bool {
-        static FEW_THREADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static LOGICAL_PROCESSORS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let logical_processors = *LOGICAL_PROCESSORS.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map(|count| count.get())
+                .ok()
+        });
         self.dock_effects_constrained()
-            || (self.settings.adaptive_effects
-                && *FEW_THREADS.get_or_init(|| {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get() <= 4)
-                        .unwrap_or(false)
-                }))
+            || crate::dock_features::adaptive_low_core_effects(
+                self.settings.adaptive_effects,
+                logical_processors,
+            )
     }
 
     fn animation_interval(&self) -> Duration {
@@ -3289,7 +3292,7 @@ impl DockApp {
                 self.settings.dock_display_count.saturating_sub(1),
             ))
             .fold(first, |limit, (_, m)| limit.min(hz(m)));
-        let constrained = self.dock_effects_constrained()
+        let constrained = self.dock_lightweight_effects()
             || self.activity.user_idle
             || self.presentation
             || crate::dock_features::power_saving_effects_constrained(

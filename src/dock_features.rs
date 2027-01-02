@@ -672,6 +672,13 @@ pub fn power_saving_effects_constrained(
         || (battery_saver_mode && ac_known && !ac_online)
 }
 
+pub fn adaptive_low_core_effects(
+    adaptive_effects: bool,
+    logical_processors: Option<usize>,
+) -> bool {
+    adaptive_effects && logical_processors.is_some_and(|count| count <= 4)
+}
+
 /// Three bounded curves; the existing Gaussian remains the default.
 pub fn magnification_curve(distance: f32, radius: f32, strength: f32, curve: u8) -> f32 {
     let x = (distance.abs() / radius.max(1.0)).clamp(0.0, 100.0);
@@ -1124,6 +1131,16 @@ fn power_saving_effect_limits_follow_the_preferences() {
     assert!(!power_saving_effects_constrained(
         false, false, false, true, false
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn adaptive_low_core_effects_respect_the_processor_threshold_and_setting() {
+    assert!(adaptive_low_core_effects(true, Some(2)));
+    assert!(adaptive_low_core_effects(true, Some(4)));
+    assert!(!adaptive_low_core_effects(true, Some(5)));
+    assert!(!adaptive_low_core_effects(true, None));
+    assert!(!adaptive_low_core_effects(false, Some(2)));
 }
 
 #[cfg(test)]

@@ -2237,10 +2237,12 @@ impl DockApp {
                             ) {
                                 if !panel.closing && reveal_progress >= 0.96 {
                                     if let Some(media) = self.media.as_ref() {
-                                        let _ = self.media_tx.send(platform::media::Command {
+                                        if self.media_tx.send(platform::media::Command {
                                             source_id: media.source_id.clone(),
                                             action,
-                                        });
+                                        }).is_err() {
+                                            self.notify("Media controls unavailable. Restart DesktopUI and try again.".into());
+                                        }
                                     }
                                 }
                             }
@@ -2285,10 +2287,12 @@ impl DockApp {
                                 &mut commands,
                             ) {
                                 if let Some(media) = self.media.as_ref() {
-                                    let _ = self.media_tx.send(platform::media::Command {
+                                    if self.media_tx.send(platform::media::Command {
                                         source_id: media.source_id.clone(),
                                         action,
-                                    });
+                                    }).is_err() {
+                                        self.notify("Media controls unavailable. Restart DesktopUI and try again.".into());
+                                    }
                                 }
                             }
                         }

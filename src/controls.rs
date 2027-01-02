@@ -705,6 +705,16 @@ pub(crate) fn paint_studio_dock(p: &Painter, rect: Rect, radius: f32, fill: Colo
             ],
             Stroke::new(0.8_f32, ink),
         );
+        p.line_segment(
+            [
+                pos2(rect.left() + inset, rect.bottom() - 2.0),
+                pos2(rect.right() - inset, rect.bottom() - 2.0),
+            ],
+            Stroke::new(
+                0.7_f32,
+                Color32::from_black_alpha(if light { 22 } else { 52 }),
+            ),
+        );
     } else if rect.height() > inset * 2.0 {
         p.line_segment(
             [
@@ -712,6 +722,16 @@ pub(crate) fn paint_studio_dock(p: &Painter, rect: Rect, radius: f32, fill: Colo
                 pos2(rect.left() + 2.0, rect.bottom() - inset),
             ],
             Stroke::new(0.8_f32, ink),
+        );
+        p.line_segment(
+            [
+                pos2(rect.right() - 2.0, rect.top() + inset),
+                pos2(rect.right() - 2.0, rect.bottom() - inset),
+            ],
+            Stroke::new(
+                0.7_f32,
+                Color32::from_black_alpha(if light { 22 } else { 52 }),
+            ),
         );
     }
 }
@@ -794,14 +814,14 @@ pub(crate) fn studio_app_highlight(
     if strength <= 0.01 {
         return;
     }
-    let tile = art.expand(2.0).intersect(panel.shrink(2.0));
+    let tile = art.expand(3.0).intersect(panel.shrink(2.0));
     if tile.is_positive() {
-        p.rect_filled(tile, 9.0, ink.gamma_multiply(strength * 0.10));
+        p.rect_filled(tile, 10.0, ink.gamma_multiply(strength * 0.14));
         if strength > 0.10 {
             p.rect_stroke(
                 tile,
-                9.0,
-                Stroke::new(0.75_f32, ink.gamma_multiply(strength * 0.13)),
+                10.0,
+                Stroke::new(0.75_f32, ink.gamma_multiply(strength * 0.18)),
             );
         }
     }

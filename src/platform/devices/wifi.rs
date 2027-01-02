@@ -510,7 +510,7 @@ impl Client {
         let guid = GUID::from_u128(interface);
         let r = unsafe { WlanDisconnect(self.handle, &guid, None) };
         check(r, "Disconnecting")?;
-        wait_for(&self.events, DISCONNECT_TIMEOUT, |notice| {
+        let confirmed = wait_for(&self.events, DISCONNECT_TIMEOUT, |notice| {
             let done = match notice {
                 Some(notice) => notice == Notice::Disconnected(interface),
                 None => self
@@ -519,6 +519,10 @@ impl Client {
             };
             done.then_some(())
         });
+        anyhow::ensure!(
+            confirmed.is_some(),
+            "Windows did not confirm the Wi-Fi disconnection"
+        );
         Ok(())
     }
 }
@@ -755,8 +759,8 @@ fn handle(bus: &Sender<Event>, networks: &mut Vec<WifiNetwork>, cmd: Cmd) {
     let result = match cmd {
         Cmd::Scan => {
             update(&client, bus, networks);
-            client.scan().map(|mut scanning| {
-                wait_for(&client.events, SCAN_TIMEOUT, |notice| {
+            client.scan().and_then(|mut scanning| {
+                let completed = wait_for(&client.events, SCAN_TIMEOUT, |notice| {
                     if let Some(Notice::ScanDone(interface)) = notice {
                         if scanning.remove(&interface) {
                             update(&client, bus, networks);
@@ -764,6 +768,8 @@ fn handle(bus: &Sender<Event>, networks: &mut Vec<WifiNetwork>, cmd: Cmd) {
                     }
                     scanning.is_empty().then_some(())
                 });
+                anyhow::ensure!(completed.is_some(), "Wi-Fi scan did not finish in time");
+                Ok(())
             })
         }
         Cmd::Refresh => Ok(()),

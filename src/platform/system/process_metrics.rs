@@ -213,7 +213,7 @@ impl EnvironmentSampler {
         let shared = latest.clone();
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         let worker = std::thread::Builder::new()
-            .name("DesktopUI performance sampler".into())
+            .name("DesktopUI Performance Runtime".into())
             .spawn(move || {
                 if let Err(error) = enable_background_ecoqos() {
                     tracing::debug!(%error, "Performance sampler EcoQoS unavailable");
