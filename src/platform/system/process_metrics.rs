@@ -17,6 +17,30 @@ extern "system" {
     ) -> i32;
 }
 
+/// EcoQoS for a non-interactive background thread only. The renderer and
+/// user-initiated launch/interaction workers keep their normal scheduling.
+pub(crate) fn enable_background_ecoqos() -> windows::core::Result<()> {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, ThreadPowerThrottling,
+        THREAD_POWER_THROTTLING_STATE,
+    };
+    // Documented version/mask: execution speed, version 1.
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: 1,
+        ControlMask: 1,
+        StateMask: 1,
+    };
+    // SAFETY: current-thread pseudo-handle and an initialized policy structure.
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            &state as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&state) as u32,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Sample {
     pub cpu_100ns: u64,
@@ -112,11 +136,28 @@ struct MemoryStatus {
     available_virtual: u64,
     available_extended: u64,
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Environment {
     pub reduced_motion: bool,
     pub remote: bool,
     pub memory_constrained: bool,
+    pub cpu_constrained: bool,
+}
+impl Environment {
+    fn bits(self) -> u8 {
+        u8::from(self.reduced_motion)
+            | (u8::from(self.remote) << 1)
+            | (u8::from(self.memory_constrained) << 2)
+            | (u8::from(self.cpu_constrained) << 3)
+    }
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            reduced_motion: bits & 1 != 0,
+            remote: bits & 2 != 0,
+            memory_constrained: bits & 4 != 0,
+            cpu_constrained: bits & 8 != 0,
+        }
+    }
 }
 static REDUCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn system_reduced_motion() -> bool {
@@ -148,7 +189,114 @@ pub(crate) fn environment() -> Environment {
             remote: GetSystemMetrics(0x1000) != 0,
             memory_constrained: memory_known
                 && (memory.total <= 4 * 1024 * 1024 * 1024 || memory.load >= 85),
+            cpu_constrained: false,
         }
+    }
+}
+
+/// A bounded, request-driven performance sampler. It sleeps on a channel
+/// instead of launching another process or polling while the UI is idle.
+/// The render thread reads only an atomic snapshot, and a full queue
+/// coalesces duplicate requests into the single pending sample.
+pub(crate) struct EnvironmentSampler {
+    tx: Option<std::sync::mpsc::SyncSender<()>>,
+    latest: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+impl EnvironmentSampler {
+    pub(crate) fn start(ctx: eframe::egui::Context, initial: Environment) -> Self {
+        use std::sync::{
+            atomic::{AtomicU8, Ordering},
+            mpsc, Arc,
+        };
+        use std::time::{Duration, Instant};
+        let latest = Arc::new(AtomicU8::new(initial.bits()));
+        let shared = latest.clone();
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let worker = std::thread::Builder::new()
+            .name("DesktopUI Performance Runtime".into())
+            .spawn(move || {
+                if let Err(error) = enable_background_ecoqos() {
+                    tracing::debug!(%error, "Performance sampler EcoQoS unavailable");
+                }
+                let mut trend = CpuPressure::default();
+                let mut previous = system_cpu_ticks().map(|v| (Instant::now(), v));
+                while rx.recv().is_ok() {
+                    let now = Instant::now();
+                    let current = system_cpu_ticks();
+                    let usage = match (previous, current) {
+                        (Some((at, old)), Some(new))
+                            if now.saturating_duration_since(at) <= Duration::from_secs(15)
+                                && now.saturating_duration_since(at)
+                                    >= Duration::from_millis(500) =>
+                        {
+                            cpu_percent(old, new)
+                        }
+                        _ => {
+                            trend = CpuPressure::default();
+                            None
+                        }
+                    };
+                    previous = current.map(|v| (now, v));
+                    let mut snapshot = environment();
+                    snapshot.cpu_constrained = trend.observe(usage);
+                    if shared.swap(snapshot.bits(), Ordering::AcqRel) != snapshot.bits() {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        let tx = match worker {
+            Ok(_) => Some(tx),
+            Err(error) => {
+                tracing::warn!(%error, "Performance sampler unavailable; using existing synchronous fallback");
+                None
+            }
+        };
+        Self { tx, latest }
+    }
+    /// Never blocks the renderer. A disconnected worker falls back to the
+    /// old low-frequency read in DockApp; no retry process is spawned.
+    pub(crate) fn request(&self) -> bool {
+        use std::sync::mpsc::TrySendError;
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| matches!(tx.try_send(()), Ok(()) | Err(TrySendError::Full(()))))
+    }
+    pub(crate) fn snapshot(&self) -> Environment {
+        Environment::from_bits(self.latest.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+#[derive(Default)]
+struct CpuPressure {
+    constrained: bool,
+    high: u8,
+    low: u8,
+}
+impl CpuPressure {
+    fn observe(&mut self, usage: Option<f64>) -> bool {
+        // Hysteresis: two sustained high readings to reduce effects, and
+        // three low readings to restore them. Never react to a single spike.
+        match usage {
+            Some(percent) if percent >= 85.0 => {
+                self.high = self.high.saturating_add(1);
+                self.low = 0;
+                if self.high >= 2 {
+                    self.constrained = true;
+                }
+            }
+            Some(percent) if percent <= 60.0 => {
+                self.low = self.low.saturating_add(1);
+                self.high = 0;
+                if self.low >= 3 {
+                    self.constrained = false;
+                }
+            }
+            _ => {
+                self.high = 0;
+                self.low = 0;
+            }
+        }
+        self.constrained
     }
 }
 
@@ -158,4 +306,97 @@ pub(crate) fn wake_request() {
 }
 pub(crate) fn wake_requests() -> u64 {
     WAKE_REQUESTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// System-wide counters, used by the resource panel and the bounded environment sampler.
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemTimes(idle: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> i32;
+}
+
+fn system_cpu_ticks() -> Option<(u64, u64)> {
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    // SAFETY: three correctly sized writable FILETIME values, read-only system query.
+    (unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0)
+        .then(|| (ticks(idle), ticks(kernel).saturating_add(ticks(user))))
+}
+
+pub(crate) fn system_usage() -> (Option<f64>, Option<(u64, u64)>) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    type Cache = (Instant, Option<(u64, u64)>, Option<f64>, Option<(u64, u64)>);
+    static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
+    let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new(None)).lock() else {
+        return (None, None);
+    };
+    let now = Instant::now();
+    if let Some((at, _, cpu, memory)) = *cache {
+        if now.duration_since(at) < Duration::from_secs(2) {
+            return (cpu, memory);
+        }
+    }
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let current = if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0 {
+        Some((ticks(idle), ticks(kernel).saturating_add(ticks(user))))
+    } else {
+        None
+    };
+    let cpu = current
+        .zip(cache.as_ref().and_then(|c| c.1))
+        .and_then(|(new, old)| cpu_percent(old, new));
+    let mut memory: MemoryStatus = unsafe { std::mem::zeroed() };
+    memory.length = std::mem::size_of::<MemoryStatus>() as u32;
+    let ram = if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 && memory.total > 0 {
+        Some((memory.total.saturating_sub(memory.available), memory.total))
+    } else {
+        None
+    };
+    *cache = Some((now, current, cpu, ram));
+    (cpu, ram)
+}
+
+fn cpu_percent(old: (u64, u64), new: (u64, u64)) -> Option<f64> {
+    let idle = new.0.checked_sub(old.0)?;
+    let total = new.1.checked_sub(old.1)?;
+    if total == 0 || idle > total {
+        return None;
+    }
+    Some(100.0 * (total - idle) as f64 / total as f64)
+}
+
+#[cfg(test)]
+mod system_usage_tests {
+    use super::{cpu_percent, CpuPressure, Environment};
+    #[test]
+    fn adaptive_pressure_has_hysteresis_and_atomic_round_trip() {
+        let mut trend = CpuPressure::default();
+        assert!(!trend.observe(Some(99.0)));
+        assert!(!trend.observe(Some(40.0)));
+        assert!(!trend.observe(Some(90.0)));
+        assert!(trend.observe(Some(91.0)));
+        assert!(trend.observe(Some(59.0)));
+        assert!(trend.observe(Some(40.0)));
+        assert!(!trend.observe(Some(40.0)));
+        for bits in 0..=15 {
+            assert_eq!(Environment::from_bits(bits).bits(), bits);
+        }
+    }
+    #[test]
+    fn cpu_counter_regression() {
+        assert_eq!(cpu_percent((10, 20), (60, 120)), Some(50.0));
+        assert_eq!(cpu_percent((10, 20), (10, 120)), Some(100.0));
+        assert_eq!(cpu_percent((10, 20), (110, 120)), Some(0.0));
+        assert_eq!(cpu_percent((10, 20), (10, 20)), None);
+        assert_eq!(cpu_percent((10, 20), (9, 120)), None);
+    }
 }

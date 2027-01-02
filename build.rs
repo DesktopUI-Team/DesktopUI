@@ -120,7 +120,7 @@ fn valid_ico(bytes: &[u8]) -> bool {
         return false;
     }
 
-    for entry in bytes[6..directory_end].chunks_exact(16) {
+    for entry in bytes[6..directory_end].as_chunks::<16>().0 {
         let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
 
         let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;

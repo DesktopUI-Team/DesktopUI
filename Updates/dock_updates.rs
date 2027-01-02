@@ -11,19 +11,23 @@ impl DockApp {
             );
             return;
         }
+        if self
+            .last_update_request
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        {
+            self.notify("Wait 30 seconds between update and rollback lookups.".into());
+            return;
+        }
         if !self.confirm_system_change("Find an earlier release",
             "Older builds may have security or compatibility issues. Pause automatic update checks and find a previous stable installer? Nothing installs until you approve it.") {
             return;
         }
         self.settings.auto_check_updates = false;
-        if let Err(error) = self.settings.save() {
-            self.notify(format!(
-                "Failed · Could not save rollback preference: {error}"
-            ));
-            return;
-        }
-        self.save_at = None;
-        self.save_notice = false;
+        // Coalesce this edit with any queued preferences. A direct save can
+        // race the writer and accidentally re-enable the automatic checks.
+        self.queue_preference_save();
+        self.last_update_request = Some(Instant::now());
+        self.update_at = Instant::now();
         self.retry_release = None;
         self.update = UpdateStatus::Checking;
         self.settings_tab = controls::SettingsTab::Updates;
@@ -102,6 +106,15 @@ impl DockApp {
             },
         ) {
             return;
+        }
+        if rollback {
+            // Persist the paused channel through the single writer before
+            // allowing a downgrade to proceed. No unverified package path.
+            self.settings.auto_check_updates = false;
+            if !self.flush_preferences(false) {
+                self.notify("Rollback paused: the update preference could not be saved. Retry after settings finish saving.".into());
+                return;
+            }
         }
         self.retry_release = Some(release.clone());
         self.update = UpdateStatus::Downloading {

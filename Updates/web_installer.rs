@@ -12,7 +12,6 @@ use std::sync::{
 mod update_state;
 use update_state::{Status, REPO};
 #[allow(dead_code)]
-#[allow(dead_code)]
 #[path = "../src/platform/system/protected_storage.rs"]
 mod protected_storage;
 #[path = "updater.rs"]

@@ -1,7 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Standalone online installer. The repository is embedded in release CI.
-#[allow(dead_code)]
-#[allow(dead_code)]
+#![allow(dead_code)]
 #[path = "../src/platform/system/protected_storage.rs"]
 mod protected_storage;
 #[allow(dead_code)]

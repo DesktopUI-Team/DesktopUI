@@ -344,32 +344,6 @@ pub fn spawn(bus: Sender<Event>) -> mpsc::SyncSender<PathBuf> {
     tx
 }
 
-#[cfg(test)]
-mod cache_tests {
-    use super::*;
-
-    #[test]
-    fn cache_names_do_not_disclose_source_paths() {
-        let name = cache_name(r"C:\Users\Example\app.exe");
-        let digest = name.strip_suffix(".cdicon").unwrap();
-        assert_eq!(digest.len(), 64);
-        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn validates_size_source_and_payload() {
-        let stamp = [7; 32];
-        let pixels = vec![255; 4 * 16 * 16];
-        let mut data = encode_icon(&stamp, [16, 16], &pixels).unwrap();
-        assert_eq!(decode_icon(&stamp, &data), Some((16, 16, pixels)));
-        assert!(decode_icon(&[8; 32], &data).is_none());
-        assert!(decode_icon(&stamp, &data[..30]).is_none());
-        data[CACHE_HEADER] = 0;
-        assert!(decode_icon(&stamp, &data).is_none());
-        assert!(encode_icon(&stamp, [MAX_EDGE + 1, 1], &vec![0; (MAX_EDGE + 1) * 4]).is_none());
-    }
-}
-
 /// A source identity from the Windows media session is either a registered
 /// AppsFolder application ID or, for some desktop players, a local EXE path.
 /// Never interpret arbitrary source IDs as shell commands or network paths.
@@ -611,11 +585,11 @@ unsafe fn load_image(item: &IShellItemImageFactory, px: i32) -> Option<(usize, u
     if got != bh {
         return None;
     }
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     } // BGRA -> RGBA (premultiplied)
-    if buf.chunks_exact(4).all(|p| p[3] == 0) {
-        for p in buf.chunks_exact_mut(4) {
+    if buf.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+        for p in buf.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
     }
@@ -641,4 +615,32 @@ fn prepare(image: image::RgbaImage, max: u32) -> (usize, usize, Vec<u8>) {
         image.height() as usize,
         image.into_raw(),
     )
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_names_do_not_disclose_source_paths() {
+        let name = cache_name(r"C:\Users\Example\app.exe");
+        let digest = name.strip_suffix(".cdicon").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn validates_size_source_and_payload() {
+        let stamp = [7; 32];
+        let pixels = vec![255; 4 * 16 * 16];
+        let mut data = encode_icon(&stamp, [16, 16], &pixels).unwrap();
+        assert_eq!(decode_icon(&stamp, &data), Some((16, 16, pixels)));
+        assert!(decode_icon(&[8; 32], &data).is_none());
+        assert!(decode_icon(&stamp, &data[..30]).is_none());
+        data[CACHE_HEADER] = 0;
+        assert!(decode_icon(&stamp, &data).is_none());
+        let oversized = MAX_EDGE + 1;
+        let payload = vec![0; oversized * 4];
+        assert!(encode_icon(&stamp, [oversized, 1], &payload).is_none());
+    }
 }

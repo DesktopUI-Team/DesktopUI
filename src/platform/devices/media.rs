@@ -8,8 +8,9 @@
 //! * **Commands are routed by `source_id`** to exactly the app the user clicked; if
 //!   that app is gone the click is dropped (never sent to a different app).
 //! * **No hangs**: every WinRT async call has a timeout and is cancelled on expiry.
-//! * **Source names are cached per source id; artwork is cached per track**, so
-//!   playback state changes do not repeatedly decode images.
+//! * **Source names are cached per source id; artwork is cached per track**.
+//!   A single bounded artwork worker decodes thumbnails independently of the
+//!   metadata/transport worker so title and playback state arrive promptly.
 //! * **Latest-value-wins delivery**: if the UI hasn't drained the channel yet, the
 //!   newest state is held and retried, and the UI is nudged to repaint, so it can
 //!   never be stuck on a stale track.
@@ -463,10 +464,33 @@ fn wait<T: RuntimeType + 'static>(op: Result<IAsyncOperation<T>>, timeout: Durat
     op.GetResults().ok()
 }
 
+type TrackKey = (String, String, String, String);
+
 struct ArtworkCache {
-    key: (String, String, String, String),
+    key: TrackKey,
     image: Option<Arc<Artwork>>,
     at: Instant,
+    attempts: u8,
+}
+
+impl ArtworkCache {
+    fn for_track(&self, key: &TrackKey) -> Option<Arc<Artwork>> {
+        if &self.key == key {
+            self.image.clone()
+        } else {
+            None
+        }
+    }
+
+    fn retry_delay(&self) -> Duration {
+        // Apps that never publish artwork should not cause repeated decoding
+        // attempts at the five-second active-session polling cadence.
+        if self.attempts < 2 {
+            ART_RETRY
+        } else {
+            Duration::from_secs(30)
+        }
+    }
 }
 
 /// Decode the content thumbnail provided by GSMTC, not the player's app icon.
@@ -526,6 +550,8 @@ fn is_playing(session: &Session) -> bool {
 enum Msg {
     Command(Command),
     Refresh,
+    ArtworkReady(TrackKey, Option<Arc<Artwork>>),
+    ArtworkWorkerUnavailable,
     Shutdown,
 }
 
@@ -574,7 +600,36 @@ fn subscribe_session(s: &Session, tx: &Sender<Msg>) -> Result<Vec<Unsub>> {
 
 // ───────────────────────────── worker ─────────────────────────────
 
-/// Browser tab of the current track, looked up once per track.
+struct ArtworkRequest {
+    key: TrackKey,
+    properties: Properties,
+}
+
+fn spawn_artwork_worker(events: Sender<Msg>) -> Option<SyncSender<ArtworkRequest>> {
+    let (tx, rx) = mpsc::sync_channel::<ArtworkRequest>(1);
+    std::thread::Builder::new()
+        .name("smtc-artwork".into())
+        .spawn(move || {
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                let _ = events.send(Msg::ArtworkWorkerUnavailable);
+                return;
+            }
+            let _com = ComGuard;
+            // WinRT media properties use Agile marshaling. Keep all thumbnail
+            // opening, reading and decoding off both the UI and media command
+            // worker; that worker publishes the text/playback state first.
+            while let Ok(request) = rx.recv() {
+                let image = decode_artwork(&request.properties).map(Arc::new);
+                if events.send(Msg::ArtworkReady(request.key, image)).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+/// One bounded browser-tab lookup per media source and track title.
 struct TabCache {
     key: (String, String),
     tab: Option<String>,
@@ -589,6 +644,8 @@ struct Worker {
     subs: HashMap<String, Vec<Unsub>>,
     identities: HashMap<String, Identity>,
     artwork: Option<ArtworkCache>,
+    artwork_pending: Option<TrackKey>,
+    artwork_tx: Option<SyncSender<ArtworkRequest>>,
 }
 
 impl Worker {
@@ -617,22 +674,44 @@ impl Worker {
         self.identities[id].clone()
     }
 
-    fn artwork(
-        &mut self,
-        key: (String, String, String, String),
-        properties: &Properties,
-    ) -> Option<Arc<Artwork>> {
-        let stale = self.artwork.as_ref().is_none_or(|cache| {
-            cache.key != key || (cache.image.is_none() && cache.at.elapsed() >= ART_RETRY)
-        });
-        if stale {
+    fn artwork(&mut self, key: TrackKey, properties: &Properties) -> Option<Arc<Artwork>> {
+        let cache = self.artwork.as_ref().filter(|cache| cache.key == key);
+        let image = cache.and_then(|cache| cache.for_track(&key));
+        let needs_art = cache
+            .is_none_or(|cache| cache.image.is_none() && cache.at.elapsed() >= cache.retry_delay());
+        // One in-flight request, no growing queue during rapid track changes.
+        // Return only an image for the exact current source/title/artist/album.
+        if needs_art && self.artwork_pending.is_none() {
+            if let Some(tx) = self.artwork_tx.as_ref() {
+                match tx.try_send(ArtworkRequest {
+                    key: key.clone(),
+                    properties: properties.clone(),
+                }) {
+                    Ok(()) => self.artwork_pending = Some(key),
+                    Err(TrySendError::Disconnected(_)) => self.artwork_tx = None,
+                    Err(TrySendError::Full(_)) => {}
+                }
+            }
+        }
+        image
+    }
+
+    fn finish_artwork(&mut self, key: TrackKey, image: Option<Arc<Artwork>>) {
+        if self.artwork_pending.as_ref() == Some(&key) {
+            self.artwork_pending = None;
+            // A later refresh verifies the complete key before publishing.
+            let attempts = self
+                .artwork
+                .as_ref()
+                .filter(|cache| cache.key == key)
+                .map_or(1, |cache| cache.attempts.saturating_add(1));
             self.artwork = Some(ArtworkCache {
                 key,
-                image: decode_artwork(properties).map(Arc::new),
+                image,
                 at: Instant::now(),
+                attempts,
             });
         }
-        self.artwork.as_ref().and_then(|cache| cache.image.clone())
     }
 
     fn tab(&mut self, exe: &str, source: &str, title: &str) -> Option<String> {
@@ -726,7 +805,9 @@ impl Worker {
         })
     }
 
-    /// The system's current session if it has media; otherwise any playing one.
+    /// Prefer a genuinely playing session, even if Windows' currently
+    /// selected media session is paused. Fall back to the selected session
+    /// when nothing is playing so explicit playback controls still work.
     fn refresh(&mut self) -> Option<NowPlaying> {
         let sessions: Vec<Session> = self
             .manager
@@ -734,19 +815,42 @@ impl Worker {
             .map(|v| v.into_iter().collect())
             .unwrap_or_default();
         self.reconcile(&sessions);
-        if let Ok(current) = self.manager.GetCurrentSession() {
-            if let Some(now) = self.snapshot(&current) {
+        let selected = self.manager.GetCurrentSession().ok();
+        let mut fallback = None;
+        let mut tried_selected = false;
+        if let Some(current) = selected.as_ref().filter(|s| is_playing(s)) {
+            tried_selected = true;
+            if let Some(now) = self.snapshot(current) {
+                if now.playing {
+                    return Some(now);
+                }
+                fallback = Some(now);
+            }
+        }
+        let selected_id = selected.as_ref().map(source_id);
+        for session in sessions.iter().filter(|s| is_playing(s)) {
+            if tried_selected
+                && selected_id
+                    .as_ref()
+                    .is_some_and(|id| source_id(session).as_str() == id.as_str())
+            {
+                continue;
+            }
+            if let Some(now) = self.snapshot(session) {
+                if now.playing {
+                    return Some(now);
+                }
+            }
+        }
+        if !tried_selected {
+            if let Some(now) = selected.as_ref().and_then(|s| self.snapshot(s)) {
                 return Some(now);
             }
         }
-        let current = sessions
-            .iter()
-            .filter(|s| is_playing(s))
-            .find_map(|s| self.snapshot(s));
-        if current.is_none() {
+        if fallback.is_none() {
             self.artwork = None;
         }
-        current
+        fallback
     }
 
     /// Routed by id: the click goes to the app it was made for, or nowhere.
@@ -841,10 +945,15 @@ impl Drop for ComGuard {
     }
 }
 
-fn absorb(m: Msg, commands: &mut Vec<Command>, shutdown: &mut bool) {
+fn absorb(m: Msg, commands: &mut Vec<Command>, shutdown: &mut bool, worker: &mut Worker) {
     match m {
         Msg::Command(c) => commands.push(c),
         Msg::Refresh => {}
+        Msg::ArtworkReady(key, image) => worker.finish_artwork(key, image),
+        Msg::ArtworkWorkerUnavailable => {
+            worker.artwork_pending = None;
+            worker.artwork_tx = None;
+        }
         Msg::Shutdown => *shutdown = true,
     }
 }
@@ -873,13 +982,16 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>, mut out: Outbox) {
         }));
     }
 
+    let artwork_tx = spawn_artwork_worker(tx.clone());
     let mut worker = Worker {
+        tab: None,
         manager,
         tx,
         subs: HashMap::new(),
         identities: HashMap::new(),
         artwork: None,
-        tab: None,
+        artwork_pending: None,
+        artwork_tx,
     };
     let mut commands = Vec::new();
     let mut first = true;
@@ -896,11 +1008,11 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>, mut out: Outbox) {
             };
             match rx.recv_timeout(timeout) {
                 Ok(m) => {
-                    absorb(m, &mut commands, &mut shutdown);
+                    absorb(m, &mut commands, &mut shutdown, &mut worker);
                     // Collapse bursts, bounded so a chatty app can't starve us.
                     for _ in 0..MAX_COALESCE_ROUNDS {
                         match rx.recv_timeout(COALESCE) {
-                            Ok(m) => absorb(m, &mut commands, &mut shutdown),
+                            Ok(m) => absorb(m, &mut commands, &mut shutdown, &mut worker),
                             Err(_) => break,
                         }
                     }
@@ -915,10 +1027,11 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>, mut out: Outbox) {
             break;
         }
 
-        // Drain anything that raced in, then run commands before sampling state.
-        loop {
+        // Drain a bounded batch of events that raced in, then run commands
+        // before sampling state. A noisy player cannot indefinitely postpone it.
+        for _ in 0..64 {
             match rx.try_recv() {
-                Ok(m) => absorb(m, &mut commands, &mut shutdown),
+                Ok(m) => absorb(m, &mut commands, &mut shutdown, &mut worker),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     shutdown = true;
@@ -994,6 +1107,43 @@ pub fn spawn(ctx: eframe::egui::Context) -> (Sender<Command>, Receiver<Option<No
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artwork_is_keyed_to_source_track_artist_and_album() {
+        let key = (
+            "player".into(),
+            "Song".into(),
+            "Artist".into(),
+            "Album".into(),
+        );
+        let art = Arc::new(Artwork {
+            size: [1, 1],
+            rgba: vec![0, 0, 0, 255],
+        });
+        let cache = ArtworkCache {
+            key,
+            image: Some(art.clone()),
+            at: Instant::now(),
+            attempts: 1,
+        };
+        assert!(Arc::ptr_eq(&cache.for_track(&cache.key).unwrap(), &art));
+        for wrong in 0..4 {
+            let mut key = cache.key.clone();
+            match wrong {
+                0 => key.0.push('!'),
+                1 => key.1.push('!'),
+                2 => key.2.push('!'),
+                _ => key.3.push('!'),
+            }
+            assert!(cache.for_track(&key).is_none());
+        }
+        assert_eq!(cache.retry_delay(), ART_RETRY);
+        let exhausted = ArtworkCache {
+            attempts: 2,
+            ..cache
+        };
+        assert_eq!(exhausted.retry_delay(), Duration::from_secs(30));
+    }
 
     #[test]
     fn shortcut_toggle_uses_live_playback_state() {

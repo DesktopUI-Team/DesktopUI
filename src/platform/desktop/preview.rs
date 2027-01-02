@@ -480,31 +480,31 @@ const WHITE: Ink = Ink(255, 255, 255, 1.0);
 fn colors(light: bool) -> Colors {
     if light {
         Colors {
-            glass: Ink(250, 252, 255, 0.45),
-            solid: Ink(244, 247, 252, 0.97),
+            glass: Ink(242, 242, 242, 0.35),
+            solid: Ink(242, 242, 242, 0.97),
             rim: Ink(255, 255, 255, 0.8),
             card: Ink(255, 255, 255, 0.5),
             card_hover: Ink(255, 255, 255, 0.88),
-            card_edge: Ink(15, 23, 42, 0.08),
-            accent: Ink(37, 99, 235, 1.0),
-            text: Ink(17, 24, 39, 1.0),
-            subtle: Ink(17, 24, 39, 0.66),
-            control: Ink(15, 23, 42, 0.07),
-            control_hover: Ink(15, 23, 42, 0.14),
+            card_edge: Ink(0, 0, 0, 0.1),
+            accent: Ink(80, 80, 80, 1.0),
+            text: Ink(32, 32, 32, 1.0),
+            subtle: Ink(32, 32, 32, 0.88),
+            control: Ink(0, 0, 0, 0.08),
+            control_hover: Ink(0, 0, 0, 0.16),
             danger: Ink(220, 53, 60, 1.0),
-            picture: Ink(15, 23, 42, 0.08),
+            picture: Ink(0, 0, 0, 0.08),
         }
     } else {
         Colors {
-            glass: Ink(16, 18, 26, 0.42),
-            solid: Ink(26, 29, 37, 0.97),
-            rim: Ink(255, 255, 255, 0.18),
-            card: Ink(255, 255, 255, 0.07),
-            card_hover: Ink(255, 255, 255, 0.15),
+            glass: Ink(28, 28, 28, 0.35),
+            solid: Ink(28, 28, 28, 0.97),
+            rim: Ink(255, 255, 255, 0.25),
+            card: Ink(217, 217, 217, 0.18),
+            card_hover: Ink(217, 217, 217, 0.26),
             card_edge: Ink(255, 255, 255, 0.1),
-            accent: Ink(96, 165, 250, 1.0),
-            text: Ink(255, 255, 255, 0.96),
-            subtle: Ink(255, 255, 255, 0.68),
+            accent: Ink(217, 217, 217, 1.0),
+            text: Ink(255, 255, 255, 1.0),
+            subtle: Ink(255, 255, 255, 0.88),
             control: Ink(255, 255, 255, 0.1),
             control_hover: Ink(255, 255, 255, 0.2),
             danger: Ink(229, 72, 77, 1.0),
@@ -1057,6 +1057,7 @@ pub struct Preview {
     group: Option<String>,
     pending: Option<(String, Instant)>,
     requested: Option<String>,
+    explicit_group: Option<String>,
     blocked: Option<String>,
     last_inside: Instant,
 }
@@ -1064,7 +1065,7 @@ impl Preview {
     pub fn new() -> Self {
         Self {
             hwnd: HWND::default(),
-            glass: AcrylicBackdrop::default(),
+            glass: AcrylicBackdrop::with_wallpaper(super::appearance::PANEL_WALLPAPER_SHARE),
             style: Style {
                 light: false,
                 blur: false,
@@ -1076,9 +1077,18 @@ impl Preview {
             group: None,
             pending: None,
             requested: None,
+            explicit_group: None,
             blocked: None,
             last_inside: Instant::now(),
         }
+    }
+
+    pub(crate) fn has_request(&self) -> bool {
+        self.requested.is_some()
+    }
+
+    pub(crate) fn overview_key(&self) -> Option<&str> {
+        self.requested.as_deref().or(self.explicit_group.as_deref())
     }
 
     pub fn is_open(&self) -> bool {
@@ -1104,7 +1114,8 @@ impl Preview {
     }
 
     fn hide(&mut self) {
-        if !self.hwnd.0.is_null() && unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+        let was_open = self.is_open();
+        if was_open {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -1115,7 +1126,23 @@ impl Preview {
         self.state.glass.set(None);
         *self.state.drawing.borrow_mut() = None;
         self.thumbnails.clear();
+        if was_open {
+            // DWM registrations are RAII-owned. Also shrink the now-hidden
+            // redirected destination so a large preview does not remain resident.
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    1,
+                    1,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
         self.group = None;
+        self.explicit_group = None;
         *self.state.content.borrow_mut() = None;
         self.state.hovered.set(None);
         self.state.pressed.set(None);
@@ -1180,9 +1207,11 @@ impl Preview {
             .map(|c| (c.layout.popup, c.layout.scale, c.light));
         let shown = match place {
             Some((popup, scale, light)) if self.style.blur => {
+                self.glass.set_tint(crate::controls::QUICK_TINT);
                 self.glass
-                    .set_tint(crate::dock_features::native_glass_tint(light));
-                self.glass.set_opacity(self.state.opacity.get());
+                    .set_blur_sigma(Some(crate::controls::QUICK_BLUR_SIGMA));
+                self.glass
+                    .set_opacity(self.state.opacity.get() * crate::controls::QUICK_BLUR);
                 self.glass.show(
                     self.hwnd,
                     popup.left,
@@ -1413,7 +1442,9 @@ impl Preview {
             if let Some(target) = targets.iter().find(|t| t.key == key.as_str()) {
                 if self.group.as_deref() == Some(target.key) {
                     self.last_inside = now;
-                    return true;
+                    self.explicit_group = Some(key.clone());
+                    // Let the explicit request rebuild a hover preview with
+                    // every current-desktop window rather than local ones.
                 }
                 self.hide();
                 let opened = Layout::for_edge(
@@ -1424,7 +1455,10 @@ impl Preview {
                     target.edge,
                 )
                 .is_some_and(|layout| self.show(dock, target, target.windows.to_vec(), layout, 0));
-                if !opened {
+                if opened {
+                    self.explicit_group = Some(key.clone());
+                    self.last_inside = now;
+                } else {
                     // Even if native preview creation fails, grouped click is a
                     // window picker, not the old arbitrary cycling behavior.
                     let entries: Vec<_> = target
@@ -1472,14 +1506,19 @@ impl Preview {
                         (c.windows.clone(), c.layout.clone(), c.page, c.light, reflow)
                     };
                     // Keep the cards in the same order when z-order changes.
-                    windows.retain(|w| target.windows.iter().any(|new| new.hwnd == w.hwnd));
+                    windows.retain(|w| target.windows.iter().any(|new| new.same_native_window(w)));
                     for w in &mut windows {
-                        if let Some(new) = target.windows.iter().find(|new| new.hwnd == w.hwnd) {
+                        if let Some(new) =
+                            target.windows.iter().find(|new| new.same_native_window(w))
+                        {
                             *w = new.clone();
                         }
                     }
                     for w in target.windows {
-                        if !windows.iter().any(|existing| existing.hwnd == w.hwnd) {
+                        if !windows
+                            .iter()
+                            .any(|existing| existing.same_native_window(w))
+                        {
                             windows.push(w.clone());
                         }
                     }
@@ -1531,7 +1570,12 @@ impl Preview {
                     return true;
                 }
                 // A short grace period bridges the gap from the icon to the popup.
-                if hovered.is_none() && now.duration_since(self.last_inside) < LEAVE_DELAY {
+                let grace = if self.explicit_group.as_deref() == Some(key.as_str()) {
+                    Duration::from_secs(2)
+                } else {
+                    LEAVE_DELAY
+                };
+                if hovered.is_none() && now.duration_since(self.last_inside) < grace {
                     if self.state.hovered.take().is_some() {
                         redraw(self.hwnd, &self.state);
                     }
